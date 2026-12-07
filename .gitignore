@@ -1,0 +1,17 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Secrets: never commit these
+.env
+secrets.toml
+.streamlit/secrets.toml
+
+# Local data: stored in Hugging Face, not in Git
+data/
+*.duckdb
+*.parquet
+*.db
