@@ -25,7 +25,7 @@ import pyarrow
 print("duckdb", duckdb.__version__, "| pandas", pd.__version__,
       "| pyarrow", pyarrow.__version__)
 
-print("DuckDB test:", duckdb.sql("select 42 as answer").fetchone()[0])
+print("DuckDB test:", duckdb.sql("select 42 as answer").fetchall()[0][0])
 
 buf = io.BytesIO()
 pd.DataFrame({"symbol": ["TEST"], "close": [1.0]}).to_parquet(buf)
