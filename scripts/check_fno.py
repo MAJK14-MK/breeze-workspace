@@ -94,8 +94,8 @@ else:
         rows.append({"label": lbl, "code": code, "expiry": exp, "strikes": x["strike_price"].nunique(),
                      "spot": x["spot_price"].median(), "stale_%": round(100 * x["is_stale"].mean(), 1),
                      "pcr_oi": round(pe_oi / ce_oi, 3) if ce_oi else None,
-                     "max_call_oi_strike": ce.loc[ce["open_interest"].idxmax(), "strike_price"] if ce["open_interest"].notna().any() else None,
-                     "max_put_oi_strike": pe.loc[pe["open_interest"].idxmax(), "strike_price"] if pe["open_interest"].notna().any() else None})
+                     "max_call_oi_strike": ce.loc[ce["open_interest"].idxmax(), "strike_price"] if ce["open_interest"].fillna(0).gt(0).any() else None,
+                     "max_put_oi_strike": pe.loc[pe["open_interest"].idxmax(), "strike_price"] if pe["open_interest"].fillna(0).gt(0).any() else None})
     print(f"\nLatest snapshot date: {latest}")
     print(pd.DataFrame(rows).head(24).to_string(index=False))
     print("(PCR and OI strikes shown only to confirm the data looks sane. They are not signals.)")
