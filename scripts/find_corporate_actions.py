@@ -1,18 +1,21 @@
-"""Step 10b: find splits, bonuses and bad data points in the stored daily history.
+"""Step 10b: find splits, bonuses, spikes and other big one-day moves in the stored daily history.
 
 READ-ONLY. Makes no Breeze calls, needs no secrets, changes nothing in the
 database. Do not run it at the same time as another script (the database allows
 one at a time).
 
-Breeze's daily history is NOT adjusted for splits and bonuses, so each one shows
-up as a one-day fall. This script lists every move of 20% or more, says whether
-the price stayed at the new level (a real change of level) or went back (a bad
-data point), and compares the size of the move with the factors real splits and
-bonuses produce. Every 'split_bonus_candidate' is still only a candidate: it
-must be confirmed against a corporate-action record before any adjustment.
+Breeze's daily history is adjusted for SOME splits and bonuses and NOT for
+others, so each event is found in the stored prices as a one-day move of 19% or
+more (19%, not 20%, so a move of exactly 20% is not lost to price rounding).
+Each move is classed from the prices alone, and every class is only a
+CANDIDATE until it is confirmed against an exchange record:
 
-It can only see moves of the size you set (default 20%). A small bonus, such as
-1:5 (a fall of about 17%), is below that line. Use --min-move 0.15 to look closer.
+  split_bonus_candidate  persistent fall by a clean factor of 2 or more
+  bad_print              a one-day spike that came all the way back
+  rebound                the return from a bad_print (its mirror, not a new event)
+  check_manually         anything else (a 1:2 bonus is 1.5, a demerger, a real
+                         crash, a price-band day, a rise that stayed)
+  too_recent             too close to the end of the data to judge
 
 Run:
   python scripts/find_corporate_actions.py
@@ -29,11 +32,11 @@ from core import corp_actions, db, settings
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--min-move", type=float, default=corp_actions.MIN_MOVE,
-                help="smallest one-day move to examine, as a fraction (default 0.20)")
-ap.add_argument("--show", type=int, default=40, help="rows to print per class (default 40)")
+                help=f"smallest one-day move to examine, as a fraction (default {corp_actions.MIN_MOVE})")
+ap.add_argument("--show", type=int, default=60, help="rows to print per class (default 60)")
 args = ap.parse_args()
 
-pd.set_option("display.width", 200)
+pd.set_option("display.width", 220)
 pd.set_option("display.max_columns", 20)
 
 con = db.connect(read_only=True)
@@ -52,13 +55,13 @@ gaps["symbol"] = gaps["code"].map(sym).fillna(gaps["code"])
 
 print(f"Instruments: {px['code'].nunique()} | candles: {len(px):,} | "
       f"{pd.to_datetime(px['ts']).min().date()} to {pd.to_datetime(px['ts']).max().date()}")
-print(f"Moves of {args.min_move:.0%} or more: {len(ev)}\n")
+print(f"One-day moves of {args.min_move:.0%} or more: {len(ev)}\n")
 counts = ev["class"].value_counts()
 meaning = {
-    "split_bonus_candidate": "price stayed at the new level, by a clean factor (a candidate, not confirmed)",
-    "bad_print": "price went back to the old level within days (a bad data point)",
-    "rebound": "the jump back after a bad_print (not a separate event)",
-    "check_manually": "level change that is not a clean factor, or a rise that stayed",
+    "split_bonus_candidate": "persistent fall by a clean factor of 2 or more (a candidate, not confirmed)",
+    "bad_print": "a one-day spike that came all the way back (data error or real spike)",
+    "rebound": "the return from a bad_print: its mirror, not a separate event",
+    "check_manually": "anything else: 1:2 bonus (1.5), demerger, real crash, price-band day, a rise that stayed",
     "too_recent": "too close to the end of the data to judge",
 }
 for k in ("split_bonus_candidate", "bad_print", "rebound", "check_manually", "too_recent"):
@@ -83,10 +86,10 @@ def show(title, d, cols, n):
         print(f"... {len(d) - n} more (all rows are in the CSV)")
 
 
-cols = ["symbol", "date", "prev_close", "close", "factor", "snapped", "persistence"]
+cols = ["symbol", "date", "prev_close", "close", "factor", "snapped", "persistence", "hint"]
 show("Split / bonus candidates (oldest first)", cand.sort_values("date"), cols, args.show)
-show("Bad data points", ev[ev["class"] == "bad_print"].sort_values("date"), cols, args.show)
-show("Check manually", ev[ev["class"] == "check_manually"].sort_values("date"),
+show("One-day spikes that came back (bad_print)", ev[ev["class"] == "bad_print"].sort_values("date"), cols, args.show)
+show("Check manually", ev[ev["class"] == "check_manually"].sort_values(["factor", "date"]),
      cols + ["direction"], args.show)
 show("Too recent to judge", ev[ev["class"] == "too_recent"], cols, args.show)
 show("Gaps of more than 7 days with no candles", gaps.sort_values("days", ascending=False),
@@ -97,4 +100,4 @@ export.mkdir(exist_ok=True)
 ev.sort_values(["class", "symbol", "date"]).to_csv(export / "corporate_action_candidates.csv", index=False)
 gaps.to_csv(export / "history_gaps.csv", index=False)
 print("\nSaved: data/exports/corporate_action_candidates.csv and data/exports/history_gaps.csv")
-print("Nothing in the database was changed.")
+print("Nothing in the database was changed. Every class above is a candidate until confirmed against an exchange record.")

@@ -1,32 +1,41 @@
 """Spot days where a stock's price jumps in a way that suggests a split, a bonus
-issue, or a bad data point. READ-ONLY: nothing is changed or adjusted here.
+issue, a demerger, a price-band day, or a bad data point. READ-ONLY: nothing is
+changed or adjusted here.
 
-Why this exists: Breeze's daily history is NOT adjusted for splits and bonuses,
-so a 10-for-1 split shows up as a one-day fall of about 90%. Indicators and
-backtests that run across such a day would be wrong.
+Why this exists: Breeze's daily history is adjusted for SOME splits and bonuses
+and NOT for others, and a few single candles are left at the old, unadjusted
+price. So each event has to be found in the stored prices, and then confirmed
+against an exchange record. A split that is already adjusted leaves no drop in
+the data, and must not be adjusted a second time.
 
-How a flagged day (a move of 20% or more) is judged, using only the price data:
+How a flagged day (a one-day move of 19% or more) is judged, using only the price data:
 
   stays      the price keeps the new level for the next sessions
-             -> a real change of level (split, bonus, demerger, or a real crash)
-  reverts    the price goes back to the old level within the next sessions
-             -> a bad data point, not a corporate action
+  reverts    the price is back within about 10% of the old level
+  unclear    in between (a partial rebound, for example)
   too_recent not enough later sessions to tell
 
-and the size of the move is compared with the factors real actions produce:
-  2, 2.5, 3, 4, 5, 6, 8, 10, 20 (for example a 1:5 split is 5, a 1:1 bonus is 2,
-  a 1:2 split plus a 4:1 bonus is 2 x 5 = 10), with a 12% tolerance because the
-  stock also moves on the day itself.
-
 Classes:
-  split_bonus_candidate  level change by a clean factor of 2 or more (a CANDIDATE:
-                         a real 50% crash would look the same, so each one must
-                         still be confirmed against a corporate-action record)
-  bad_print              the move reverts
-  rebound                the jump back after a bad_print (not a separate event)
-  check_manually         level change that is not a clean factor (demerger, big real
-                         move), a rise that stays (reverse split?), or unclear
+  split_bonus_candidate  a persistent fall by a clean factor of 2 or more
+                         (a CANDIDATE: a real 50% crash looks the same, so each
+                         one must be confirmed against a corporate-action record)
+  bad_print              a one-day spike that came all the way back (a data error,
+                         or a real spike: the price data cannot tell which)
+  rebound                the move that brings the price back after a bad_print, in
+                         the opposite direction and by about the same factor.
+                         It is the mirror of the spike, NOT a separate event.
+  check_manually         anything else: a fall by a factor below 2 (a 1:2 bonus
+                         is 1.5, for example), a demerger, a real crash, a
+                         price-band day, a rise that stayed, or unclear
   too_recent             too close to the end of the data to judge
+
+The 'hint' column adds clues, never decisions:
+  exactly_20pct    the move is almost exactly 20%, which is how a price-band
+                   limit looks
+  bonus_ratio_like a persistent fall near 1.25, 1.33, 1.5 or 1.67 (bonus 1:4,
+                   1:3, 1:2 or 2:3). A real fall of that size looks the same.
+  rise_stayed      a rise that kept its level (reverse split or real rally)
+  cluster_N        N or more instruments flagged on the same date
 """
 from __future__ import annotations
 
@@ -35,16 +44,21 @@ import math
 import numpy as np
 import pandas as pd
 
-MIN_MOVE = 0.20
+MIN_MOVE = 0.19         # not 0.20: a 20% move can compute as 19.9% once prices are rounded to the tick
 LOOK_AFTER = 3          # sessions after the move used to judge it
 MIN_AFTER = 2           # fewer than this and the move is 'too_recent'
-NEAR = math.log(1.3)    # "close to a level" means within about 30%
+NEAR = math.log(1.3)    # "close to the new level" means within about 30%
+REVERT_TOL = math.log(1.10)   # "back at the old level" means within about 10%
 CLEAN_FACTORS = (2, 2.5, 3, 4, 5, 6, 8, 10, 20)
 SNAP_TOL = 0.12
-REBOUND_WINDOW = 6      # sessions after a bad_print in which a jump back is its rebound
+REBOUND_WINDOW = 6      # sessions after a bad_print in which the return counts as its mirror
+MIRROR_TOL = math.log(1.25)   # the return factor must be within 25% of the spike factor
+BONUS_RATIOS = (1.25, 4 / 3, 1.5, 5 / 3)   # bonus 1:4, 1:3, 1:2, 2:3
+BONUS_TOL = 0.05
+CLUSTER_MIN = 3
 
 COLUMNS = ["code", "date", "prev_close", "close", "direction", "factor", "snapped",
-           "persistence", "after_median", "class"]
+           "persistence", "after_median", "class", "hint"]
 
 
 def snap_factor(f: float):
@@ -58,24 +72,47 @@ def judge_persistence(p0: float, p1: float, after) -> tuple[str, float | None]:
         return "too_recent", None
     m = float(np.median(after))
     d0, d1 = abs(math.log(m / p0)), abs(math.log(m / p1))
+    if d0 <= REVERT_TOL and d0 < d1:
+        return "reverts", m
     if d1 <= d0 and d1 <= NEAR:
         return "stays", m
-    if d0 < d1 and d0 <= NEAR:
-        return "reverts", m
     return "unclear", m
 
 
-def classify(direction: str, persistence: str, snapped, bad_print_just_before: bool) -> str:
+def classify(direction: str, persistence: str, snapped, is_mirror: bool) -> str:
     if persistence == "too_recent":
         return "too_recent"
+    if is_mirror:
+        return "rebound"
     if persistence == "reverts":
         return "bad_print"
-    if persistence == "stays":
-        if direction == "jump" and bad_print_just_before:
-            return "rebound"
-        if direction == "drop" and snapped:
-            return "split_bonus_candidate"
+    if persistence == "stays" and direction == "drop" and snapped:
+        return "split_bonus_candidate"
     return "check_manually"
+
+
+def _is_mirror(i: int, direction: str, factor: float, last_bad) -> bool:
+    """Is this move the return from a one-day spike seen a few sessions ago?"""
+    if last_bad is None:
+        return False
+    bad_i, bad_dir, bad_factor = last_bad
+    return (i - bad_i <= REBOUND_WINDOW and direction != bad_dir
+            and abs(math.log(factor / bad_factor)) <= MIRROR_TOL)
+
+
+def _hints(row, cluster_size: int) -> str:
+    out = []
+    f, d, persistence, klass = row["factor"], row["direction"], row["persistence"], row["class"]
+    if klass in ("check_manually", "too_recent"):
+        if (d == "drop" and abs(f - 1.25) <= 0.006) or (d == "jump" and abs(f - 1.2) <= 0.008):
+            out.append("exactly_20pct")
+        if d == "drop" and persistence == "stays" and any(abs(f / r - 1) <= BONUS_TOL for r in BONUS_RATIOS):
+            out.append("bonus_ratio_like")
+        if d == "jump" and persistence == "stays":
+            out.append("rise_stayed")
+    if cluster_size >= CLUSTER_MIN:
+        out.append(f"cluster_{cluster_size}")
+    return ";".join(out)
 
 
 def detect(df: pd.DataFrame, min_move: float = MIN_MOVE) -> pd.DataFrame:
@@ -92,18 +129,22 @@ def detect(df: pd.DataFrame, min_move: float = MIN_MOVE) -> pd.DataFrame:
         if len(c) < 3:
             continue
         move = np.abs(c[1:] / c[:-1] - 1)
-        last_bad = -10 ** 9
+        last_bad = None
         for i in np.nonzero(move >= min_move - 1e-12)[0] + 1:
             p0, p1 = float(c[i - 1]), float(c[i])
             direction = "drop" if p1 < p0 else "jump"
             factor = max(p0 / p1, p1 / p0)
             persistence, m = judge_persistence(p0, p1, c[i + 1:i + 1 + LOOK_AFTER])
             snapped = snap_factor(factor)
-            klass = classify(direction, persistence, snapped, i - last_bad <= REBOUND_WINDOW)
+            klass = classify(direction, persistence, snapped, _is_mirror(int(i), direction, factor, last_bad))
             if klass == "bad_print":
-                last_bad = i
-            rows.append((code, dates[i], p0, p1, direction, factor, snapped, persistence, m, klass))
-    return pd.DataFrame(rows, columns=COLUMNS)
+                last_bad = (int(i), direction, factor)
+            rows.append((code, dates[i], p0, p1, direction, factor, snapped, persistence, m, klass, ""))
+    ev = pd.DataFrame(rows, columns=COLUMNS)
+    if not ev.empty:
+        size = ev.groupby("date")["code"].transform("nunique")
+        ev["hint"] = [_hints(r, int(n)) for (_, r), n in zip(ev.iterrows(), size)]
+    return ev
 
 
 def find_gaps(df: pd.DataFrame, min_days: int = 7) -> pd.DataFrame:
