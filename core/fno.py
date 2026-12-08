@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from core import db, master, transform
+from core import db, master, rawsave, transform
 from core.breeze_client import BreezeError, DailyLimitReached, SessionExpired
 from core.history import MARKET_CLOSE, expected_complete
 
@@ -389,7 +389,7 @@ def plan_chains(universe, expiries, exp: date, n_expiries: int):
 
 
 def run_chains(client, con, jobs, now: datetime, label: str, max_calls: int | None = None,
-               progress=None) -> dict:
+               progress=None, save_raw: bool = False) -> dict:
     fetched, results, state = [], [], {"stopped": None}
 
     def guard():
@@ -443,12 +443,23 @@ def run_chains(client, con, jobs, now: datetime, label: str, max_calls: int | No
             if progress:
                 progress(i, len(jobs), res)
 
+    raw_folder = None
     try:
         loop()
     finally:                      # chains already fetched are saved even if the run is cut short
-        stored = store_chains(con, fetched, label, now)
+        if save_raw:              # first the raw responses go to disk; a full disk must never stop the real save
+            try:
+                raw_folder = rawsave.save_raw_chains(fetched, now, label)
+            except Exception:
+                raw_folder = None
+        try:
+            stored = store_chains(con, fetched, label, now)
+        except Exception as e:    # a bug in the saving step becomes a message, not a lost run
+            where = f" The raw chains are in {raw_folder}." if raw_folder else ""
+            stored = {"run_date": None, "rows": 0, "chains": 0,
+                      "error": f"saving failed ({type(e).__name__}: {str(e)[:160]}).{where}"}
     if stored["error"]:
         for r in results:
             if r["status"] == "ok":
                 r["status"] = "not_stored"
-    return {"results": results, "stopped": state["stopped"], "stored": stored}
+    return {"results": results, "stopped": state["stopped"], "stored": stored, "raw_folder": raw_folder}

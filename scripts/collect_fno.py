@@ -143,7 +143,7 @@ problems = []
 if do_chains and chain_jobs:
     started = datetime.now()
     calls0 = client.calls_this_run
-    cres = fno.run_chains(client, con, chain_jobs, now, label, args.max_calls,
+    cres = fno.run_chains(client, con, chain_jobs, now, label, args.max_calls, save_raw=True,
                           progress=lambda i, n, r: print(f"  chain {i}/{n} {r['symbol']} {r['expiry']} -> {r['status']}"))
     stored = cres["stored"]
     print("\n=== Option chains ===")

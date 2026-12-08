@@ -192,8 +192,10 @@ with tempfile.TemporaryDirectory() as tmp:
           len(notes) == 3 and any("GHOST" in n for n in notes) and any("failed verification" in n for n in notes))
     uni_sym, _ = fno.select_universe(con, "all", ["tcs", "nifty"])
     check("explicit symbols override the mode", [u["symbol"] for u in uni_sym] == ["TCS", "NIFTY"])
-    check("symbol file ignores comments and blanks",
-          fno.read_symbol_file(Path(__file__).resolve().parents[1] / "config" / "chain_symbols.txt")[:2] == ["RELIANCE", "HDFCBANK"])
+    
+    sf = Path(tmp) / "syms.txt"
+    sf.write_text("# comment\n\nreliance  # trailing\nHDFCBANK\n   \n", encoding="utf-8")
+    check("symbol file ignores comments and blanks", fno.read_symbol_file(sf) == ["RELIANCE", "HDFCBANK"])
 
     # ============================================================ futures
     jobs, missing = fno.plan_futures(con, uni_all, expiries, EXP, 2)

@@ -100,7 +100,9 @@ def option_chain(df: pd.DataFrame, snapshot_label: str,
         "total_sell_qty": _int(df["total_sell_qty"]),
     })
     # A contract that did not trade on the snapshot day carries an old price.
-    out["is_stale"] = ltt.dt.date < snap_date
+    # A missing trade time counts as stale. This compares datetimes with a Timestamp, never with a
+    # date object, so it works however pandas hands back the date.
+    out["is_stale"] = ~(ltt.dt.normalize() >= pd.Timestamp(snap_date))
     return out.drop_duplicates(
         ["snapshot_date", "snapshot_label", "stock_code",
          "expiry_date", "opt_type", "strike_price"])
