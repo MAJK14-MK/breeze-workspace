@@ -23,3 +23,4 @@ for f in files:
     if len(df) > 2:
         print("...")
         print(df.tail(1).to_string(index=False))
+        
