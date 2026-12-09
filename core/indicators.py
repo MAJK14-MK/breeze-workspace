@@ -77,7 +77,9 @@ WARMUP = {"ema_20": 19, "ema_50": 49, "ema_200": 199, "rsi_14": 14, "atr_14": 13
 
 STATE_RULES = {
     "trend_state": "strong_up: close>ema_20>ema_50>ema_200 and adx_14>=25 | up: close>ema_50>ema_200 and adx_14>=20 | "
-                   "strong_down / down: the mirror | range: anything else, including every day with adx_14<20 | n/a: ema_200 or adx_14 missing",
+                   "turning_up: close above all three averages, adx_14>=20 and ema_50 not above ema_200 | "
+                   "strong_down / down / turning_down: the mirror | range: anything else, including every day with adx_14<20 | "
+                   "n/a: ema_200 or adx_14 missing",
     "momentum_state": "overbought: rsi_14>=70 | oversold: rsi_14<=30 | strong: rsi_14>=55 and macd_hist>0 | "
                       "weak: rsi_14<=45 and macd_hist<0 | neutral: otherwise | n/a: missing",
     "volume_state": "surge: rel_volume>=2 | high: >=1.5 | low: <0.7 | normal: otherwise | n/a: missing",
@@ -378,7 +380,11 @@ def add_states(df: pd.DataFrame) -> pd.DataFrame:
         up = (c > e50) & (e50 > e200) & (adx_v >= 20)
         s_dn = (c < e20) & (e20 < e50) & (e50 < e200) & (adx_v >= 25)
         dn = (c < e50) & (e50 < e200) & (adx_v >= 20)
-    out["trend_state"] = np.select([~have, s_up, up, s_dn, dn], ["n/a", "strong_up", "up", "strong_down", "down"], "range")
+    with np.errstate(invalid="ignore"):
+        t_up = (c > e20) & (c > e50) & (c > e200) & (adx_v >= 20)
+        t_dn = (c < e20) & (c < e50) & (c < e200) & (adx_v >= 20)
+    out["trend_state"] = np.select([~have, s_up, up, t_up, s_dn, dn, t_dn],
+                                   ["n/a", "strong_up", "up", "turning_up", "strong_down", "down", "turning_down"], "range")
     r, mh = g("rsi_14"), g("macd_hist")
     with np.errstate(invalid="ignore"):
         out["momentum_state"] = np.select(

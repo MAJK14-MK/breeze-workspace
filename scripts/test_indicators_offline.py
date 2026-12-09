@@ -582,7 +582,7 @@ big_out = I.compute_indicators(big_in, big_in[big_in.stock_code == "NIFTY"][["ts
 secs = time.time() - t0_
 print(f"      (225 instruments x 1,239 days = {len(big_in):,} rows in {secs:.1f} seconds)")
 check("a full-size run (225 instruments x 5 years) finishes in under 90 seconds and returns every row", len(big_out) == len(big_in) and secs < 90)
-check("full-size run: every state column holds only its documented labels", set(big_out.trend_state.unique()) <= {"n/a", "strong_up", "up", "strong_down", "down", "range"}
+check("full-size run: every state column holds only its documented labels", set(big_out.trend_state.unique()) <= {"n/a", "strong_up", "up", "turning_up", "strong_down", "down", "turning_down", "range"}
       and set(big_out.momentum_state.unique()) <= {"n/a", "overbought", "oversold", "strong", "weak", "neutral"} and set(big_out.rs_state.unique()) <= {"n/a", "leader", "laggard", "neutral"})
 
 print(f"\nAll {passed} checks passed.")
