@@ -151,6 +151,8 @@ def render():
     st.metric(label=f"{sym} · {tables.display_name(sym, series.get('name'))}", value="–" if not math.isfinite(_num(series["close"])) else f"{series['close']:,.2f}",
               delta=None if not math.isfinite(chg) else f"{chg * 100:+.2f}%")
     st.caption(f"Close of {str(series['px_date'])[:10]} · futures {str(series.get('fut_date'))[:10] if series.get('has_futures') else 'none'} · options {str(series.get('opt_date'))[:10] if series.get('has_options') else 'none'}")
+    if bool(series.get("has_options")):
+        nav.open_button("fno_move", "Open F&O Move", "s360_open_fno", fm_request=sym)
     left, right = st.columns([7, 5], gap="medium")
     with right:
         d, a = _assessment(r, series, choice)

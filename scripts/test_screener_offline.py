@@ -751,5 +751,5 @@ with env(BZW_WORKSPACE_DATA=WS, BZW_WORKSPACE_DB=WS / "none.duckdb", BZW_WORKSPA
     from workspace import nav
     nav.PAGES.clear()
     am = AppTest.from_file(str(ROOT / "workspace" / "main.py"), default_timeout=120).run()
-    check("main.py: starts without an exception and registers the four pages (watchlist, screener, stock360, data_health) for jumps", not am.exception and set(nav.PAGES) == {"watchlist", "screener", "stock360", "data_health"})
+    check("main.py: starts without an exception and registers the five pages (watchlist, screener, stock360, fno_move, data_health) for jumps", not am.exception and set(nav.PAGES) == {"watchlist", "screener", "stock360", "fno_move", "data_health"})
 print(f"\nAll {passed} checks passed.")

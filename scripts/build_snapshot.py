@@ -67,4 +67,14 @@ if Path(args.out).resolve() == (Path(settings.DATA_DIR) / "snapshot").resolve():
         print(f"\n  Signal log {sig['signal_date']}: {sig['new']} new, {sig['kept']} already logged, {sig['skipped_lagging']} left out (candle older than that date).")
     except Exception as e:                                          # noqa: BLE001 - the snapshot is built either way
         print(f"\n  (The signal log was not updated: {type(e).__name__}: {str(e)[:160]})")
+if Path(args.out).resolve() == (Path(settings.DATA_DIR) / "snapshot").resolve():          # the F&O files are built beside the real snapshot only
+    try:
+        from core import fno_files
+        fm = fno_files.build_from_path(settings.DB_PATH, Path(settings.DATA_DIR) / "fno", Path(settings.DATA_DIR) / "fno_cache", args.overrides)
+        print(f"\n  F&O files: {len(fm['days'])} chain day(s), strikes kept for {len(fm['strike_days'])}, {fm['counts']['computed_summaries']} new day(s) worked on in {fm['seconds']} s. "
+              f"Change in open interest on {fm['strike_days'][-1]}: " + (", ".join(f"{k} {v:,}" for k, v in sorted(fm["newest_day_status"].items(), key=lambda kv: -kv[1])) or "none"))
+        for n in fm["notes"]:
+            print("  note:", n)
+    except Exception as e:                                          # noqa: BLE001 - the snapshot is built either way
+        print(f"\n  (The F&O files were not updated: {type(e).__name__}: {str(e)[:160]})")
 print("\nNext: python scripts/run_workspace.py")
