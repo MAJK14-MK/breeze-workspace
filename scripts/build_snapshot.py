@@ -60,4 +60,11 @@ for f, size in snapshot.read_meta(args.out)["files"].items():
     print(f"  {f}: {size / 1e6:.2f} MB")
 for n in meta["notes"]:
     print("  note:", n)
+if Path(args.out).resolve() == (Path(settings.DATA_DIR) / "snapshot").resolve():          # only the real snapshot is logged, never a test build
+    try:
+        from core import signals
+        sig = signals.log_from_snapshot(args.out, Path(settings.DATA_DIR) / "signals")
+        print(f"\n  Signal log {sig['signal_date']}: {sig['new']} new, {sig['kept']} already logged, {sig['skipped_lagging']} left out (candle older than that date).")
+    except Exception as e:                                          # noqa: BLE001 - the snapshot is built either way
+        print(f"\n  (The signal log was not updated: {type(e).__name__}: {str(e)[:160]})")
 print("\nNext: python scripts/run_workspace.py")

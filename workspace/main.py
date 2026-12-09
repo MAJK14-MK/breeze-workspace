@@ -8,15 +8,22 @@ import streamlit as st                                              # noqa: E402
 
 st.set_page_config(page_title="Breeze Workspace", page_icon=":material/monitoring:", layout="wide", initial_sidebar_state="collapsed")
 
-from workspace import ui                                            # noqa: E402
-from workspace.views import data_health, watchlist                  # noqa: E402
+from workspace import nav, ui                                       # noqa: E402
+from workspace.views import data_health, screener, stock360, watchlist   # noqa: E402
 
 ui.inject_css()
-pages = [st.Page(watchlist.render, title="Watchlist", icon=":material/monitoring:", url_path="watchlist", default=True),
-         st.Page(data_health.render, title="Data Health", icon=":material/health_and_safety:", url_path="data-health")]
+PAGE_DEFS = [("watchlist", watchlist.render, "Watchlist", ":material/monitoring:", "watchlist", True),
+             ("screener", screener.render, "Screener", ":material/filter_alt:", "screener", False),
+             ("stock360", stock360.render, "Stock 360", ":material/query_stats:", "stock-360", False),
+             ("data_health", data_health.render, "Data Health", ":material/health_and_safety:", "data-health", False)]
+pages = []
+for key, fn, title, icon, path, default in PAGE_DEFS:
+    page = st.Page(fn, title=title, icon=icon, url_path=path, default=default)
+    nav.register(key, page)
+    pages.append(page)
 try:
-    nav = st.navigation(pages, position="top")
+    nav_bar = st.navigation(pages, position="top")
 except TypeError:                                                   # an older Streamlit without a top navigation bar
-    nav = st.navigation(pages)
+    nav_bar = st.navigation(pages)
 ui.render_header(ui.load_snapshot())
-nav.run()
+nav_bar.run()

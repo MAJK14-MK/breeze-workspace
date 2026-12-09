@@ -6,7 +6,7 @@ import math
 import pandas as pd
 import streamlit as st
 
-from workspace import charts, tables, ui, watchlist_store as store
+from workspace import charts, nav, tables, ui, watchlist_store as store
 
 
 def _stretch(fn):
@@ -107,13 +107,12 @@ def _chart_tab(view, r):
     if h.empty:
         st.info("No chart history is stored for this instrument.")
         return
-    c1, c2, c3 = st.columns([1.2, 3.4, 2.4])
+    c1, c2 = st.columns([1, 1.6])
     with c1:
         win = st.segmented_control("Window", list(charts.WINDOWS), default="6M", key="wl_window") or "6M"
     with c2:
-        over = st.pills("Overlays", charts.OVERLAYS, selection_mode="multi", default=["EMA 20", "EMA 50", "EMA 200"], key="wl_overlays") or []
-    with c3:
         pan = st.pills("Panels", charts.PANELS, selection_mode="multi", default=["Volume", "RSI"], key="wl_panels") or []
+    over = st.pills("Overlays", charts.OVERLAYS, selection_mode="multi", default=["EMA 20", "EMA 50", "EMA 200"], key="wl_overlays") or []
     for name, ch in charts.build_panels(h, win, tuple(over), tuple(pan)):
         st.altair_chart(ch, **_stretch(st.altair_chart))
     st.caption("Prices are split- and bonus-adjusted. Candles: green closed above the open, red below.")
@@ -167,7 +166,7 @@ def render():
     with top[1]:
         table_view = st.segmented_control("View", list(tables.VIEWS), default="Overview", key="wl_view") or "Overview"
     with top[2]:
-        layout = st.segmented_control("Layout", ["Split", "Table"], default="Split", key="wl_layout") or "Split"
+        layout = st.segmented_control("Layout", ["Split", "Wide", "Table"], default="Split", key="wl_layout") or "Split"
     with top[3]:
         st.write("")
         _render_editor(path, valid, wl, symbols)
@@ -194,7 +193,7 @@ def render():
         st.selectbox("Selected instrument", order, key="wl_symbol")
         detail = st.container()
     else:
-        left, detail_col = st.columns([5, 7], gap="medium")
+        left, detail_col = st.columns([5, 7] if layout == "Split" else [8, 6], gap="medium")
         _table(left)
         with detail_col:
             st.selectbox("Selected instrument", order, key="wl_symbol")
@@ -203,6 +202,7 @@ def render():
     row = u[u["symbol"] == sym].iloc[0]
     with detail:
         _price_header(row)
+        nav.open_button("stock360", "Open in Stock 360", "wl_open_360", s360_request=sym)
         tabs = st.tabs(["Chart", "Indicators", "F&O"])
         with tabs[0]:
             _chart_tab(view, row)
