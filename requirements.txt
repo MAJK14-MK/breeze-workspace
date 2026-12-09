@@ -4,3 +4,5 @@ pandas
 pyarrow
 breeze-connect
 requests
+streamlit>=1.46
+altair
