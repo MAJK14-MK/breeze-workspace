@@ -754,7 +754,7 @@ with env(BZW_WORKSPACE_DATA=WS, BZW_WORKSPACE_DB=WSDB, BZW_WORKSPACE_NOW="2026-1
     from workspace import nav as navmod
     navmod.PAGES.clear()
     am = AppTest.from_file(str(ROOT / "workspace" / "main.py"), default_timeout=120).run()
-    check("main.py: starts without an exception and registers the five pages (watchlist, screener, stock360, fno_move, data_health) for jumps", not am.exception and set(navmod.PAGES) == {"watchlist", "screener", "stock360", "fno_move", "data_health"})
+    check("main.py: starts without an exception and registers the six pages (watchlist, screener, stock360, fno_move, evidence, data_health) for jumps", not am.exception and set(navmod.PAGES) == {"watchlist", "screener", "stock360", "fno_move", "evidence", "data_health"})
 
 # ---- the read-only check script, run for real
 def run_check(data, *extra):

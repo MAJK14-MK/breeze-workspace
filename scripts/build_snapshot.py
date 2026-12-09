@@ -77,4 +77,11 @@ if Path(args.out).resolve() == (Path(settings.DATA_DIR) / "snapshot").resolve():
             print("  note:", n)
     except Exception as e:                                          # noqa: BLE001 - the snapshot is built either way
         print(f"\n  (The F&O files were not updated: {type(e).__name__}: {str(e)[:160]})")
+if Path(args.out).resolve() == (Path(settings.DATA_DIR) / "snapshot").resolve():          # the live outcomes are built beside the real snapshot only
+    try:
+        from core import outcomes
+        om = outcomes.build_from_folders(args.out, Path(settings.DATA_DIR) / "signals", Path(settings.DATA_DIR) / "outcomes")
+        print(f"\n  Live outcomes: {sum(om['counts'].values())} signal(s) replayed on candles to {om['asof']}: " + (", ".join(f"{k} {v}" for k, v in sorted(om["counts"].items(), key=lambda kv: -kv[1])) or "none"))
+    except Exception as e:                                          # noqa: BLE001 - the snapshot is built either way
+        print(f"\n  (The live outcomes were not updated: {type(e).__name__}: {str(e)[:160]})")
 print("\nNext: python scripts/run_workspace.py")
