@@ -176,7 +176,26 @@ def _fut_checked(con, code, expiry):
     return _to_date(r[0][0]) if r else None
 
 
+def _supported_day(con, code, expiry, d):
+    """The marker a run may record for a contract: never later than the newest candle stored for THAT contract (see core.history.supported_marker)."""
+    if d is None:
+        return None
+    _, newest, _ = _fut_range(con, code, expiry)
+    return d if newest is None or d <= newest else newest
+
+
+def _marker_supported(con, code, expiry, checked):
+    """True when the candles stored for this contract reach the marker. A marker the data does not support (written by the older code, which recorded
+    the clock's 'latest finished day' even when the provider had not published it) is not trusted."""
+    _, newest, _ = _fut_range(con, code, expiry)
+    return newest is not None and newest >= checked
+
+
 def _set_fut_checked(con, code, expiry, d):
+    _write_fut_checked(con, code, expiry, _supported_day(con, code, expiry, d))
+
+
+def _write_fut_checked(con, code, expiry, d):
     con.execute("INSERT OR REPLACE INTO futures_status (stock_code, expiry_date, checked_through, updated_at) "
                 "VALUES (?, ?, ?, ?)", [code, expiry, d, datetime.now()])
 
@@ -191,7 +210,7 @@ def clean_futures(df: pd.DataFrame):
 
 def futures_needs_call(con, code, expiry, exp: date) -> bool:
     checked = _fut_checked(con, code, expiry)
-    if checked is not None and checked >= exp:
+    if checked is not None and checked >= exp and _marker_supported(con, code, expiry, checked):
         return False
     _, mx, _ = _fut_range(con, code, expiry)
     return not (mx is not None and mx >= expiry)

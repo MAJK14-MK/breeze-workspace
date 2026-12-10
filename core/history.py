@@ -97,10 +97,23 @@ def get_status(con, code: str):
     return bool(rows[0][0]), _to_date(rows[0][1])
 
 
+def supported_marker(con, code: str, checked):
+    """The 'checked up to' marker a run may record: never later than the newest 1day candle actually stored for this instrument.
+
+    The data provider can lag: the newest finished day may not be published yet. A marker that claims that day anyway makes every later run
+    say 'already up to date' and skip it for good. The price of this rule is small: while a day is still unpublished each run asks again
+    (one call per instrument), and on a market holiday those calls find nothing."""
+    if checked is None:
+        return None
+    _, newest, _ = get_range(con, code)
+    return checked if newest is None or checked <= newest else newest
+
+
 def update_status(con, code: str, done=None, checked=None) -> None:
     cur_done, cur_checked = get_status(con, code)
     done = cur_done if done is None else done
     checked = cur_checked if checked is None else checked
+    checked = supported_marker(con, code, checked)           # never claim more than the stored candles show
     con.execute(
         "INSERT OR REPLACE INTO history_status "
         "(stock_code, bar_interval, backfill_done, checked_through, updated_at) "
@@ -120,7 +133,7 @@ def plan_calls(con, code: str, exp: date, target: date, chunk_days: int) -> int:
         if span > TOLERANCE_DAYS:
             calls += math.ceil(span / chunk_days)
     else:
-        if checked is None or checked < exp:
+        if checked is None or checked < exp or checked > mx:
             calls += 1
         if not done:
             span = (mn - target).days
@@ -186,7 +199,7 @@ def sync_instrument(client, con, code: str, exp: date, target: date,
             done = True
             note("listed later than the requested start")
         update_status(con, code, done=done)
-    elif checked is None or checked < exp:          # update to the latest finished day
+    elif checked is None or checked < exp or checked > mx:          # update to the latest finished day
         if mx <= exp:
             fetch(mx, exp)
         update_status(con, code, checked=exp)
