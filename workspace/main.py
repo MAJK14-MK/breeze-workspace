@@ -12,6 +12,8 @@ from workspace import nav, ui                                       # noqa: E402
 from workspace.views import data_health, evidence, fno_move, screener, stock360, watchlist   # noqa: E402
 
 ui.inject_css()
+from workspace import auth                                         # noqa: E402
+auth.gate()                                                         # nothing below runs for a visitor who is not let in
 PAGE_DEFS = [("watchlist", watchlist.render, "Watchlist", ":material/monitoring:", "watchlist", True),
              ("screener", screener.render, "Screener", ":material/filter_alt:", "screener", False),
              ("stock360", stock360.render, "Stock 360", ":material/query_stats:", "stock-360", False),
@@ -27,5 +29,6 @@ try:
     nav_bar = st.navigation(pages, position="top")
 except TypeError:                                                   # an older Streamlit without a top navigation bar
     nav_bar = st.navigation(pages)
+auth.sign_out_button()
 ui.render_header(ui.load_snapshot())
 nav_bar.run()

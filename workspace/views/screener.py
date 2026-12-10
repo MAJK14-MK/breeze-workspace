@@ -8,6 +8,7 @@ import streamlit as st
 from core import screener as engine
 from core import signals as siglog
 from workspace import nav, screen_data, screen_tables as T, ui, watchlist_store as store
+from workspace import screen_history as H
 
 
 def _stretch(fn):
@@ -89,6 +90,8 @@ def render():
         return
     folder, built = str(ui.snapshot_dir()), view.meta["built_at"]
     allsig = screen_data.signals(folder, built)
+    hist = H.load(ui.data_dir() / "backtests", engine.RULES_VERSION)
+    H.render_banner(hist)
     st.caption(f"Rules version {engine.RULES_VERSION} · unvalidated: a setup says what today's data looks like, not what will happen. Step 20 will measure how each setup did afterwards.")
     cov = siglog.coverage(ui.data_dir() / "signals")
     if len(cov):
@@ -109,6 +112,7 @@ def render():
         return
     f = _filters()
     shown = T.apply_filters(allsig, f)
+    shown = H.neutral_order(shown)
     st.caption(T.summary_text(allsig, shown))
     if shown.empty:
         st.info("No setup passes these filters. Loosen one of them (for example the verdict or the risk/reward).")
@@ -117,7 +121,7 @@ def render():
     st.session_state["sc_order"] = order
     if st.session_state.get("sc_sel") not in order:
         st.session_state["sc_sel"] = order[0]
-    table = T.build_display(shown)
+    table = H.with_history(T.build_display(shown), shown, hist)
     cfg = {h: st.column_config.NumberColumn(h, format=fm) for h, fm in T.column_formats().items()}
     st.dataframe(T.style_display(table), hide_index=True, height=min(36 * len(table) + 40, 460), column_config=cfg, on_select=_on_select,
                  selection_mode="single-row", key="sc_table", **_stretch(st.dataframe))

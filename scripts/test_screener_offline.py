@@ -617,7 +617,7 @@ with env(BZW_WORKSPACE_DATA=WS, BZW_WORKSPACE_DB=WS / "none.duckdb", BZW_WORKSPA
     t = texts(at)
     check("screener page: renders with no exception, states the rules version and that the rules are unvalidated, and reports the signal log", not at.exception and "Rules version 1" in t and "unvalidated" in t and "Signal log: 1 day(s) recorded, newest 2026-12-08" in t)
     tb = at.dataframe[0].value
-    check("screener page: the table shows the 9 stocks (best setup each, F&O stocks only) with the documented columns, highest evidence first", len(tb) == 9 and list(tb.columns) == T.COLUMNS and tb.Evidence.is_monotonic_decreasing and "9 setup(s) on 9 stock(s) shown" in t)
+    check("screener page: the table shows the 9 stocks (best setup each, F&O stocks only) with the documented columns, in symbol order A to Z", len(tb) == 9 and list(tb.columns) == T.COLUMNS and tb.Symbol.is_monotonic_increasing and "9 setup(s) on 9 stock(s) shown" in t)
     check("screener page: the first row is selected and its detail is shown - heading, plan table, reasons, flags", f"#### {tb.Symbol.iloc[0]} · " in t and any(len(d.value) == 5 for d in at.dataframe[1:]) and "Why it matched" in t)
     at.segmented_control(key="sc_dir").set_value("Short").run()
     check("filter Direction = Short: only the 4 short setups remain", not at.exception and sorted(at.dataframe[0].value.Symbol) == ["EBRK", "FRAL", "GLAG", "HSQU"] and all(d.startswith("▼") for d in at.dataframe[0].value.Dir))
