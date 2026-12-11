@@ -816,7 +816,7 @@ def main(argv=None, out=None, clock=None, client_factory=None) -> int:
     ap.add_argument("--every", type=int, default=DEFAULT_EVERY, help="minutes between polls (default 3)")
     ap.add_argument("--max-calls", type=int, default=None)
     ap.add_argument("--frozen-polls", type=int, default=FROZEN_STOP)
-    ap.add_argument("--client-factory", default=None)
+    ap.add_argument("--client-factory", default="breeze_factory:make")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     say = (lambda s="": (sys.stdout.write(s + "\n"), sys.stdout.flush())) if out is None else (lambda s="": out(s + "\n"))
