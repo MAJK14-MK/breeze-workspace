@@ -636,36 +636,12 @@ class Poller:
 
 # ================================================================ the client
 def make_client(spec=None):
-    """The logged-in Breeze client. With --client-factory module:function that function is called with no arguments; otherwise the usual entry points of core.breeze_client are tried."""
-    if spec:
-        if ":" not in spec:
-            raise ClientError("--client-factory must look like module:function, for example core.breeze_client:connect")
-        mod, fn = spec.split(":", 1)
-        try:
-            fn_obj = getattr(importlib.import_module(mod), fn)
-        except (ImportError, AttributeError) as e:
-            raise ClientError(f"--client-factory {spec} could not be loaded ({type(e).__name__}: {str(e)[:100]}).")
-    else:
-        try:
-            bc = importlib.import_module("core.breeze_client")
-        except ImportError as e:
-            raise ClientError(f"core/breeze_client.py could not be imported ({e}). Run this from the project, in the environment your other scripts use.")
-        fn_obj = next((getattr(bc, n) for n in CLIENT_NAMES if callable(getattr(bc, n, None))), None)
-        if fn_obj is None:
-            names = ", ".join(n for n in dir(bc) if not n.startswith("_")) or "(nothing)"
-            raise ClientError("this tool could not find your login in core/breeze_client.py. It offers: " + names + ". Run it again with  --client-factory core.breeze_client:<the function that logs in and returns the client>")
+    """The logged-in Breeze client. Step 31: the work is done by scripts/breeze_login.py, which also understands a BreezeClient class."""
     try:
-        client = fn_obj()
-    except TypeError as e:
-        sig = ""
-        try:
-            sig = " (it is " + fn_obj.__name__ + str(inspect.signature(fn_obj)) + ")"
-        except (TypeError, ValueError):
-            pass
-        raise ClientError(f"the login function needs arguments this tool does not know{sig}: {str(e)[:100]}. Point --client-factory at a function that takes none.")
-    if not hasattr(client, "option_chain"):
-        raise ClientError(f"what the login returned ({type(client).__name__}) has no option_chain method, so it is not the Breeze client. Use --client-factory.")
-    return client
+        import breeze_login                                                  # the file next to this one
+    except ImportError:
+        raise ClientError("scripts/breeze_login.py was not found next to intraday.py. Extract the Step 31 zip again.")
+    return breeze_login.resolve_client(spec, ClientError, root=ROOT)
 
 
 # ================================================================ commands

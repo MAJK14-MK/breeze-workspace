@@ -405,6 +405,23 @@ def upload_to_hf(zip_path: Path, repo: str, token: str, api=None, dry_run: bool 
     return {"uploaded": True, "dry_run": False, "path_in_repo": in_repo}
 
 
+def _archive_intraday(args, root, data, out):
+    """After a backup: archive the intraday option-chain days (one verified zip per day, uploaded once with --hf). A failure here is a WARNING; it never changes the backup's own result."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import intraday_archive as ia
+    except ImportError:
+        return
+    try:
+        hf = None
+        if args.hf:
+            s = find_hf_settings(Path(args.secrets) if args.secrets else root / ".streamlit" / "secrets.toml", args.hf_repo)
+            hf = {"repo": s["repo"], "token": s["token"]}
+        ia.archive_all(data, Path(out).parent / "intraday", hf=hf, dry_run=args.dry_run)
+    except Exception as e:                                          # noqa: BLE001
+        print(f"WARNING: the intraday archive step failed ({type(e).__name__}: {str(e)[:160]}). The workspace backup above is complete; run  python scripts/intraday_archive.py --hf  to retry.")
+
+
 # ================================================================ the command line
 def _age_text(hours: float) -> str:
     return f"{hours:.0f} hour(s)" if hours < 48 else f"{hours / 24:.0f} day(s)"
@@ -459,6 +476,7 @@ def main(argv=None) -> int:
                 upload_to_hf(res["path"], s["repo"], s["token"], dry_run=args.dry_run)
             elif args.dry_run:
                 print("--dry-run only matters together with --hf.")
+            _archive_intraday(args, root, data, out)
             return 0
         if target is None:
             raise BackupError(f"There is no backup in {out}. Make one with:  python scripts/backup_workspace.py")
