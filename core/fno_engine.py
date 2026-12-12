@@ -102,7 +102,7 @@ def oi_by_strike(c: pd.DataFrame) -> pd.DataFrame:
     """Call and put open interest per strike (rows without a figure count as zero), sorted by strike."""
     if not len(c):
         return pd.DataFrame(columns=["call_oi", "put_oi"], dtype=float)
-    p = c.pivot_table(index="strike", columns="side", values="oi", aggfunc="sum").reindex(columns=["CE", "PE"]).fillna(0.0)
+    p = c.groupby(["strike", "side"])["oi"].sum().unstack("side").reindex(columns=["CE", "PE"]).fillna(0.0)
     p.columns = ["call_oi", "put_oi"]
     return p.sort_index()
 
