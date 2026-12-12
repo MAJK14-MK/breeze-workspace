@@ -1,342 +1,369 @@
-"""F&O features from FUTURES: buildup type and streaks, open-interest trend, basis trend and rollover.
+"""The F&O engine (roadmap Phase 2 and the verdict of Phase 3): pure functions on clean tables (see core/fno_data.py). No screen, no database, no Breeze, no network.
 
-NOTHING IS STORED. Everything is worked out on read from the continuous futures series built in Step 14
-(core/fno_adjust.py: bonuses and splits already adjusted, one row per stock and day, near contract chosen only
-within 40 days of expiry). Option-chain features and implied volatility are in core/fno_options.py.
+WHAT IT COMPUTES, per symbol and day, from the end-of-day option chain and the near-month future
+  BUILDUP        price up + open interest up = long buildup; price down + OI up = short buildup; price up + OI down = short covering; price down + OI down = long unwinding. The price and the open interest are
+                 the NEAR-MONTH FUTURE's, compared with the previous day's SAME contract: on the day the near month rolls to the next one the change is empty (the two contracts' open interest can not be compared).
+  STREAK         how many days in a row the same buildup type has held, ending today.
+  OI WALLS       the strike with the most put open interest (support) and the most call open interest (resistance) in the nearest expiry, within +-15% of the spot (far strikes carry old, stale open interest).
+  RISING FLOOR   the support strike over the last 3 days of the SAME expiry: rising, falling, flat or mixed. The same for the resistance (the ceiling).
+  PCR, MAX PAIN  put open interest over call open interest; the strike at which option BUYERS in total would lose the most if the expiry settled there.
+  ATM IV, IV RANK  the at-the-money implied volatility from the chain's last traded prices, and where it sits within its own saved history. THE RANK IS EMPTY until 20 days of history exist (the roadmap: for
+                 stocks it needs months of saved data).
+  BASIS          the future's close minus the spot, as a share of the spot, and whether it is widening or narrowing over 3 days of the same contract.
+  EXPECTED MOVE  spot x IV x sqrt(days / 365).
 
-BUILDUP TYPE (price change against open-interest change, on the near contract's own day)
-  long_buildup    price up,   open interest up    new buyers are entering
-  short_buildup   price down, open interest up    new sellers are entering
-  short_covering  price up,   open interest down  sellers are leaving
-  long_unwinding  price down, open interest down  buyers are leaving
-  none            no change in price or in open interest (or a value is missing)
-  A move smaller than MIN_PRICE_MOVE or an open-interest change smaller than MIN_OI_MOVE is 'none': it is noise,
-  not a signal. Both thresholds are my choices and are untested until Step 20.
-
-WHICH OPEN INTEREST. Near-month open interest falls on the last days before expiry because positions are rolled to
-the next month, not because buyers or sellers left. So:
-  * until DTE_USE_TOTAL days before expiry the near contract's own open-interest change is used;
-  * from then on, and on the roll day, the change in near + next open interest (total_oi_chg from Step 14) is used;
-  * on the expiry day itself no buildup is given at all (settlement is happening, so the numbers are not a view).
-  oi_basis tells which one was used ('near', 'total' or 'none').
-
-THE OPEN-INTEREST LEVEL. oi is the open interest of near + next contract (the near contract alone when there is no next
-one), in shares. Near-month open interest alone drops at every expiry and jumps at every roll, so only the sum is a
-trend. A bonus or split restates the number of shares on the ex-date; Step 14 already restated the history, so changes
-across those dates are comparable. oi_chg_5 and oi_chg_20 are the changes over 5 and 20 sessions; oi_pct_20 is where
-today's level sits among the last 20 sessions (0 = lowest, 1 = highest), blank until 20 exist.
-
-STREAK. The number of consecutive trading days the same buildup type has held, ending today (1 = today only). A day
-with type 'none' or no buildup ends the streak. A streak is counted per stock and never runs across a missing day in
-the series (a gap in the data ends it). streak_pct is the price change over the streak: the near contract's own daily
-returns multiplied together, so a roll from one contract to the next never adds a jump.
-
-BASIS TREND. basis_pct comes from Step 14 (near close / adjusted cash close - 1) and converges to zero by itself as the
-expiry nears, so the trend is read on basis_ann (annualised, blank in the last 3 days). basis_z is today's basis_ann against
-the mean and standard deviation of the previous BASIS_WINDOW sessions (today excluded), blank until 20 are available.
-basis_chg_5 is the change in basis_ann over 5 sessions (in annual terms: 0.02 = 2 percentage points a year).
-
-ROLLOVER. rollover_pct = next-month open interest / (near + next) open interest. It rises toward 1 in the last days
-before expiry. roll_cost_pct = next close / near close - 1 is the calendar spread (the cost of rolling).
-
-NO LOOK-AHEAD. Every value on a date uses only that date and earlier ones. The tests recompute on truncated data and
-require identical values.
+THE SWING VERDICT (Phase 3) takes a trade idea (direction, entry, stop, target 1, optional target 2) and scores four things, each +1, 0 or -1: the buildup; the rising floor (or falling ceiling for a short); whether an
+OI wall stands between the entry and target 1; and whether target 1 is within the expected move. A total of +2 or more is 'supports', -2 or less is 'against', anything else 'neutral'. THESE RULES ARE UNTESTED
+ASSUMPTIONS (roadmap principle 4): scripts/fno_tools.py log + report keep a record of every verdict next to what actually happened, so they can be judged after 4 weeks.
 """
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
-MIN_PRICE_MOVE = 0.001      # 0.1 percent
-MIN_OI_MOVE = 0.005         # 0.5 percent of the open interest
-DTE_USE_TOTAL = 5           # within this many calendar days of expiry, use near + next open interest
-BASIS_WINDOW = 60
-BASIS_MIN = 20
-OI_WINDOWS = (5, 20)
-MIN_FRONT_DTE = 3           # the front option expiry is the first with at least this many days to run
-MAX_STREAK_GAP_DAYS = 7     # a hole of more than this many calendar days in the series ends a streak
+from core import opt_greeks as G
 
-TYPES = ("long_buildup", "short_buildup", "short_covering", "long_unwinding", "none")
-STREAK_TYPES = TYPES[:4]
-
-OUT_COLUMNS = [
-    "stock_code", "trade_date", "near_ok", "near_expiry", "dte", "is_expiry_day", "roll", "close", "price_chg_pct",
-    "oi_basis", "oi_chg_pct", "buildup", "streak", "streak_pct", "oi", "oi_chg_5", "oi_chg_20", "oi_pct_20",
-    "volume", "rel_volume_fut", "basis_pct", "basis_ann", "basis_z", "basis_chg_5", "rollover_pct", "roll_cost_pct",
-    "basis_suspect", "break_flag"]
+BUILDUPS = ("long_buildup", "short_buildup", "short_covering", "long_unwinding", "none")
+SUPPORTIVE = {1: ("long_buildup", "short_covering"), -1: ("short_buildup", "long_unwinding")}
+STREAK_MIN = 3
+WALL_WINDOW_PCT = 0.15
+FLOOR_DAYS = 3
+BASIS_DAYS, BASIS_TOL = 3, 0.0005
+IV_RANK_MIN_DAYS = 20
+HOLD_DAYS = 5
+SCORE_SUPPORTS, SCORE_AGAINST = 2, -2
+REACH_EASY, REACH_STRETCH = 1.0, 2.0
+VERDICTS = ("supports", "neutral", "against", "no_data", "invalid")
+OVERVIEW_COLUMNS = ["symbol", "date", "spot", "fut_close", "price_chg_pct", "oi_chg_pct", "buildup", "streak", "pcr", "support", "resistance", "max_pain", "support_shift", "resistance_shift", "floor", "ceiling",
+                    "atm_iv", "iv_rank", "iv_percentile", "iv_days", "basis_pct", "basis_trend", "expiry", "days_to_expiry", "em_pct"]
 
 
-class FnoEngineError(Exception):
-    """A problem the user must see. The message says what to send us."""
+def _f(x):
+    """A plain float, or NaN."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+    return v
 
 
-# ================================================================ building blocks
-def classify_buildup(price_chg: float, oi_chg_pct: float, min_price: float = MIN_PRICE_MOVE, min_oi: float = MIN_OI_MOVE) -> str:
-    """The buildup type for one day. Missing values and moves below the noise thresholds give 'none'."""
-    if price_chg is None or oi_chg_pct is None or not (math.isfinite(price_chg) and math.isfinite(oi_chg_pct)):
-        return "none"
-    if abs(price_chg) < min_price or abs(oi_chg_pct) < min_oi:
+def _ok(x) -> bool:
+    return x is not None and isinstance(x, (int, float, np.floating, np.integer)) and math.isfinite(float(x))
+
+
+# ================================================================ buildup and streak
+def buildup_type(price_chg, oi_chg) -> str:
+    """'long_buildup', 'short_buildup', 'short_covering', 'long_unwinding', or 'none' when either change is empty or exactly zero."""
+    if not (_ok(price_chg) and _ok(oi_chg)) or price_chg == 0 or oi_chg == 0:
         return "none"
     if price_chg > 0:
-        return "long_buildup" if oi_chg_pct > 0 else "short_covering"
-    return "short_buildup" if oi_chg_pct > 0 else "long_unwinding"
+        return "long_buildup" if oi_chg > 0 else "short_covering"
+    return "short_buildup" if oi_chg > 0 else "long_unwinding"
 
 
-def streak_lengths(types, trade_dates, max_gap_days: int = MAX_STREAK_GAP_DAYS) -> np.ndarray:
-    """Consecutive days (today included) with the same buildup type. 0 for 'none'. A gap of more than max_gap_days
-    calendar days in the dates ends the streak."""
-    n = len(types)
-    out = np.zeros(n, dtype=int)
-    if n == 0:
-        return out
-    d = pd.to_datetime(pd.Series(trade_dates)).to_numpy("datetime64[ns]")
-    gap = np.r_[0.0, np.diff(d).astype("timedelta64[D]").astype(float)]
-    run, prev = 0, None
-    for i in range(n):
-        t = types[i]
-        if t not in STREAK_TYPES:
-            run, prev = 0, None
-        elif t == prev and gap[i] <= max_gap_days:
-            run += 1
-        else:
-            run, prev = 1, t
-        out[i] = run
-    return out
-
-
-def _roll(x, n, how, min_periods=None):
-    r = pd.Series(np.asarray(x, dtype=float)).rolling(n, min_periods=n if min_periods is None else min_periods)
-    return getattr(r, how)().to_numpy()
-
-
-def _shift(x, n):
-    x = np.asarray(x, dtype=float)
-    out = np.full(len(x), np.nan)
-    if n < len(x):
-        out[n:] = x[:len(x) - n]
-    return out
-
-
-# ================================================================ the feature frame
-def build_fno_features(cont: pd.DataFrame, min_price: float = MIN_PRICE_MOVE, min_oi: float = MIN_OI_MOVE,
-                       dte_use_total: int = DTE_USE_TOTAL) -> pd.DataFrame:
-    """cont is the output of fno_adjust.build_features (the continuous series with the basis added). One row per
-    stock and day, with the columns in OUT_COLUMNS."""
-    need = ["stock_code", "trade_date", "near_ok", "near_close", "near_oi", "near_volume", "dte", "is_expiry_day", "roll",
-            "near_ret", "near_oi_chg", "total_oi_chg", "oi_total", "next_oi", "next_close", "basis_pct", "basis_ann", "basis_suspect", "break_flag", "near_expiry"]
-    if cont is None or len(cont) == 0:
-        return pd.DataFrame(columns=OUT_COLUMNS)           # nothing to work on is not an error
-    missing = [c for c in need if c not in cont.columns]
-    if missing:
-        raise FnoEngineError(f"The continuous series is missing columns {missing}. It must come from fno_adjust.build_features.")
-    d = cont.copy()
-    d["stock_code"] = d["stock_code"].astype(str)
-    d["trade_date"] = pd.to_datetime(d["trade_date"]).dt.normalize().astype("datetime64[ns]")
-    d = d.sort_values(["stock_code", "trade_date"], kind="stable").reset_index(drop=True)
-    parts = []
-    for code, g in d.groupby("stock_code", sort=False):
-        n = len(g)
-        ok = g["near_ok"].to_numpy(bool)
-        f = lambda c: pd.to_numeric(g[c], errors="coerce").to_numpy(float)
-        close, oi, vol = f("near_close"), f("near_oi"), f("near_volume")
-        dte = f("dte")
-        exp_day = g["is_expiry_day"].to_numpy(bool)
-        roll = g["roll"].to_numpy(bool)
-        ret = f("near_ret")
-        near_chg, tot_chg, tot_oi = f("near_oi_chg"), f("total_oi_chg"), f("oi_total")
-        use_total = ok & ~exp_day & (roll | (dte <= dte_use_total))
-        use_near = ok & ~exp_day & ~use_total
-        prev_tot = tot_oi - tot_chg                         # total open interest yesterday
-        with np.errstate(divide="ignore", invalid="ignore"):
-            base_near = oi - near_chg                       # near open interest yesterday
-            pct_near = np.where(base_near > 0, near_chg / base_near, np.nan)
-            pct_tot = np.where(prev_tot > 0, tot_chg / prev_tot, np.nan)
-        oi_chg = np.where(use_total, pct_tot, np.where(use_near, pct_near, np.nan))
-        basis_kind = np.where(use_total, "total", np.where(use_near, "near", "none"))
-        buildup = np.array([classify_buildup(ret[i], oi_chg[i], min_price, min_oi) if ok[i] else "none" for i in range(n)], dtype=object)
-        streak = streak_lengths(buildup, g["trade_date"])
-        level = np.where(np.isfinite(tot_oi) & (tot_oi > 0), tot_oi, oi)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            oi5, oi20 = level / _shift(level, 5) - 1.0, level / _shift(level, 20) - 1.0
-            oi_pct20 = _pct_rank(level, 20)
-            relv = vol / _shift(_roll(vol, 20, "median", 15), 1)
-        oi5[~np.isfinite(oi5)] = np.nan
-        oi20[~np.isfinite(oi20)] = np.nan
-        relv[~np.isfinite(relv)] = np.nan
-        basis, ann = f("basis_pct"), f("basis_ann")
-        prior = pd.Series(ann).shift(1)
-        mu, sd = prior.rolling(BASIS_WINDOW, min_periods=BASIS_MIN).mean().to_numpy(), prior.rolling(BASIS_WINDOW, min_periods=BASIS_MIN).std(ddof=1).to_numpy()
-        with np.errstate(divide="ignore", invalid="ignore"):
-            bz = np.where(sd > 0, (ann - mu) / sd, np.nan)
-            b5 = ann - _shift(ann, 5)
-            rollover = np.where(tot_oi > 0, f("next_oi") / tot_oi, np.nan)
-            cost = np.where(close > 0, f("next_close") / close - 1.0, np.nan)
-        pc = np.where(np.isfinite(ret), ret, np.nan)
-        part = pd.DataFrame({
-            "stock_code": code, "trade_date": g["trade_date"].to_numpy(), "near_ok": ok, "near_expiry": g["near_expiry"].to_numpy(),
-            "dte": dte, "is_expiry_day": exp_day, "roll": roll, "close": close, "price_chg_pct": pc, "oi_basis": basis_kind,
-            "oi_chg_pct": oi_chg, "buildup": buildup, "streak": streak, "oi": level, "oi_chg_5": oi5, "oi_chg_20": oi20,
-            "oi_pct_20": oi_pct20, "volume": vol, "rel_volume_fut": relv, "basis_pct": basis, "basis_ann": ann,
-            "basis_z": bz, "basis_chg_5": b5, "rollover_pct": rollover, "roll_cost_pct": cost,
-            "basis_suspect": g["basis_suspect"].to_numpy(bool), "break_flag": g["break_flag"].to_numpy(bool)})
-        # a near contract that is not valid blanks every value on that row
-        blank = ~ok
-        for c in ("close", "price_chg_pct", "oi_chg_pct", "oi", "oi_chg_5", "oi_chg_20", "oi_pct_20", "volume", "rel_volume_fut",
-                  "basis_pct", "basis_ann", "basis_z", "basis_chg_5", "rollover_pct", "roll_cost_pct"):
-            part.loc[blank, c] = np.nan
-        part.loc[blank, "oi_basis"] = "none"
-        parts.append(part)
-    out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=OUT_COLUMNS)
-    if len(out):
-        out["streak_pct"] = _streak_price_change(out)
-    else:
-        out["streak_pct"] = pd.Series(dtype=float)
-    return out[OUT_COLUMNS].reset_index(drop=True)
-
-
-def _pct_rank(x, window):
-    """Share of the last `window` finite values (today included) that are <= today's value. Blank until a full window."""
-    x = np.asarray(x, dtype=float)
-    out = np.full(len(x), np.nan)
-    if len(x) < window:
-        return out
-    w = np.lib.stride_tricks.sliding_window_view(x, window)
-    with np.errstate(invalid="ignore"):
-        pct = (w <= w[:, -1:]).mean(axis=1)
-    pct[~np.isfinite(w).all(axis=1)] = np.nan
-    out[window - 1:] = pct
-    return out
-
-
-def _streak_price_change(f: pd.DataFrame) -> np.ndarray:
-    """Price change over the streak ending on each row: the daily own-contract returns of the streak multiplied together."""
-    res = np.full(len(f), np.nan)
-    code = f["stock_code"].to_numpy()
-    ret = f["price_chg_pct"].to_numpy(float)
-    streak = f["streak"].to_numpy(int)
-    for i in range(len(f)):
-        s_ = streak[i]
-        if s_ <= 0 or i - s_ + 1 < 0 or code[i - s_ + 1] != code[i]:
-            continue
-        r = ret[i - s_ + 1:i + 1]
-        if np.isfinite(r).all():
-            res[i] = float(np.prod(1.0 + r) - 1.0)
-    return res
-
-
-def latest_snapshot(feat: pd.DataFrame) -> pd.DataFrame:
-    """The newest row of every stock."""
-    if feat.empty:
-        return feat.copy()
-    return feat.sort_values(["stock_code", "trade_date"], kind="stable").groupby("stock_code", sort=True).tail(1).reset_index(drop=True)
-
-
-# ================================================================ market-wide view
-def market_breadth(feat: pd.DataFrame, min_stocks: int = 20) -> pd.DataFrame:
-    """One row per day: how many stocks sit in each buildup type, and the share of bullish types. Blank under min_stocks."""
-    cols = ["trade_date", "n", "long_buildup", "short_buildup", "short_covering", "long_unwinding", "none", "bullish_share", "bearish_share"]
-    if feat.empty:
+def near_futures_series(futures: pd.DataFrame) -> pd.DataFrame:
+    """One row per symbol and day for the NEAREST contract that has not expired (expiry on or after the day), with the day-on-day change in price and open interest against the SAME contract's previous row
+    (empty on a roll day and on a symbol's first day) and the buildup type."""
+    cols = ["symbol", "date", "expiry", "close", "oi", "volume", "price_chg_pct", "oi_chg_pct", "buildup"]
+    f = futures.dropna(subset=["date", "expiry", "close"])
+    f = f[f["expiry"] >= f["date"]]
+    if not len(f):
         return pd.DataFrame(columns=cols)
-    f = feat[feat["near_ok"] & ~feat["is_expiry_day"]]
-    cnt = f.pivot_table(index="trade_date", columns="buildup", values="stock_code", aggfunc="count", fill_value=0)
-    for t in TYPES:
-        if t not in cnt:
-            cnt[t] = 0
-    cnt = cnt[list(TYPES)]
-    out = cnt.copy()
-    out["n"] = cnt.sum(axis=1)
+    f = f.sort_values(["symbol", "date", "expiry"]).groupby(["symbol", "date"], as_index=False).head(1).sort_values(["symbol", "date"]).reset_index(drop=True)
+    g = f.groupby("symbol")
+    same = (f["expiry"] == g["expiry"].shift()).to_numpy()
+    prev_close, prev_oi = g["close"].shift().to_numpy(dtype=float), g["oi"].shift().to_numpy(dtype=float)
+    close, oi = f["close"].to_numpy(dtype=float), f["oi"].to_numpy(dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
-        out["bullish_share"] = (cnt["long_buildup"] + cnt["short_covering"]) / out["n"]
-        out["bearish_share"] = (cnt["short_buildup"] + cnt["long_unwinding"]) / out["n"]
-    small = out["n"] < min_stocks
-    out.loc[small, ["bullish_share", "bearish_share"]] = np.nan
-    return out.reset_index()[cols]
+        f["price_chg_pct"] = np.where(same & (prev_close > 0), (close / prev_close - 1.0) * 100.0, np.nan)
+        f["oi_chg_pct"] = np.where(same & (prev_oi > 0), (oi / prev_oi - 1.0) * 100.0, np.nan)
+    f["buildup"] = [buildup_type(p, o) for p, o in zip(f["price_chg_pct"], f["oi_chg_pct"])]
+    return f[cols]
 
 
-# ================================================================ options joined to futures
-OPT_COLUMNS = ["opt_expiry", "opt_dte", "opt_spot", "opt_forward", "opt_atm_iv", "opt_expected_move_pct", "opt_skew_25", "opt_pcr_oi", "opt_pcr_vol",
-               "opt_call_wall", "opt_call_wall_dist", "opt_call_wall_share", "opt_put_wall", "opt_put_wall_dist", "opt_put_wall_share",
-               "opt_max_pain", "opt_max_pain_dist", "opt_back_iv", "opt_term_slope", "opt_iv_rank", "opt_iv_percentile",
-               "opt_d_pcr_oi", "opt_d_atm_iv", "opt_put_wall_shift", "opt_call_wall_shift", "opt_chg_ok", "opt_note"]
+def streak_of(types) -> tuple:
+    """(type, length) of the run of the same buildup type that ends the list; ('none', 0) when the last is 'none' or the list is empty."""
+    types = list(types)
+    if not types or types[-1] in (None, "none"):
+        return "none", 0
+    last, n = types[-1], 0
+    for t in reversed(types):
+        if t != last:
+            break
+        n += 1
+    return last, n
 
 
-def front_back(summary: pd.DataFrame, label: str = "eod", min_dte: int = MIN_FRONT_DTE) -> pd.DataFrame:
-    """One row per stock and snapshot day: the front option expiry (first with at least min_dte days to run) and the back
-    expiry's volatility. term_slope = back volatility - front volatility (positive = later expiries cost more). Index
-    chains have weekly expiries, so for an index the 'back' is the next WEEK, not the next month. Columns are OPT_COLUMNS
-    plus stock_code and trade_date. Blank for a stock with no expiry that far out."""
-    cols = ["stock_code", "trade_date"] + OPT_COLUMNS
-    if summary is None or len(summary) == 0:
-        return pd.DataFrame(columns=cols)
-    s = summary[(summary["snapshot_label"] == label) & (summary["dte"] >= min_dte)].copy()
-    s = s.sort_values(["snapshot_date", "stock_code", "expiry_date"], kind="stable")
-    s["rk"] = s.groupby(["snapshot_date", "stock_code"]).cumcount()
-    front = s[s["rk"] == 0].copy()
-    back = s[s["rk"] == 1][["snapshot_date", "stock_code", "atm_iv"]].rename(columns={"atm_iv": "opt_back_iv"})
-    f = front.merge(back, how="left", on=["snapshot_date", "stock_code"])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        spot = f["spot"].to_numpy(float)
-        dist = lambda k: np.where(spot > 0, f[k].to_numpy(float) / spot - 1.0, np.nan)
-        out = pd.DataFrame({
-            "stock_code": f["stock_code"], "trade_date": f["snapshot_date"], "opt_expiry": f["expiry_date"], "opt_dte": f["dte"], "opt_spot": f["spot"],
-            "opt_forward": f["forward"], "opt_atm_iv": f["atm_iv"], "opt_expected_move_pct": f["expected_move_pct"], "opt_skew_25": f["skew_25"],
-            "opt_pcr_oi": f["pcr_oi"], "opt_pcr_vol": f["pcr_vol"], "opt_call_wall": f["call_wall"], "opt_call_wall_dist": dist("call_wall"),
-            "opt_call_wall_share": f["call_wall_share"], "opt_put_wall": f["put_wall"], "opt_put_wall_dist": dist("put_wall"),
-            "opt_put_wall_share": f["put_wall_share"], "opt_max_pain": f["max_pain"], "opt_max_pain_dist": dist("max_pain"),
-            "opt_back_iv": f["opt_back_iv"], "opt_term_slope": f["opt_back_iv"] - f["atm_iv"],
-            "opt_iv_rank": f["iv_rank"] if "iv_rank" in f else np.nan, "opt_iv_percentile": f["iv_percentile"] if "iv_percentile" in f else np.nan,
-            "opt_d_pcr_oi": f["d_pcr_oi"] if "d_pcr_oi" in f else np.nan, "opt_d_atm_iv": f["d_atm_iv"] if "d_atm_iv" in f else np.nan,
-            "opt_put_wall_shift": f["put_wall_shift"] if "put_wall_shift" in f else np.nan,
-            "opt_call_wall_shift": f["call_wall_shift"] if "call_wall_shift" in f else np.nan,
-            "opt_chg_ok": f["chg_ok"].astype(bool) if "chg_ok" in f else False, "opt_note": f["note"]})
-    return out[cols].reset_index(drop=True)
+# ================================================================ one day's chain
+def oi_by_strike(c: pd.DataFrame) -> pd.DataFrame:
+    """Call and put open interest per strike (rows without a figure count as zero), sorted by strike."""
+    if not len(c):
+        return pd.DataFrame(columns=["call_oi", "put_oi"], dtype=float)
+    p = c.pivot_table(index="strike", columns="side", values="oi", aggfunc="sum").reindex(columns=["CE", "PE"]).fillna(0.0)
+    p.columns = ["call_oi", "put_oi"]
+    return p.sort_index()
 
 
-def build_fno_frame(fut: pd.DataFrame, summary: pd.DataFrame, label: str = "eod") -> pd.DataFrame:
-    """Futures features and front-expiry option features side by side, one row per stock and day. It is an OUTER join, so a
-    day that has option data but no futures candle yet (or the reverse) keeps its row with the other half blank."""
-    opt = front_back(summary, label)
-    f = fut.copy()
-    f["trade_date"] = pd.to_datetime(f["trade_date"]).dt.normalize().astype("datetime64[ns]")
-    if len(opt):
-        opt["trade_date"] = pd.to_datetime(opt["trade_date"]).dt.normalize().astype("datetime64[ns]")
-    out = f.merge(opt, how="outer", on=["stock_code", "trade_date"]) if len(opt) else f.assign(**{c: np.nan for c in OPT_COLUMNS})
-    return out.sort_values(["trade_date", "stock_code"], kind="stable").reset_index(drop=True)
+def oi_walls(c: pd.DataFrame, spot=None, window_pct=WALL_WINDOW_PCT) -> dict:
+    """{'support', 'resistance', 'support_oi', 'resistance_oi'}: the strikes with the most put and the most call open interest, within +-window_pct of the spot when both are known. A tie goes to the strike
+    nearer the spot, then the lower one. None where there is no open interest at all."""
+    p = oi_by_strike(c)
+    sp = _f(spot)
+    if window_pct and math.isfinite(sp) and sp > 0:
+        p = p[(p.index >= sp * (1 - window_pct)) & (p.index <= sp * (1 + window_pct))]
+
+    def top(col):
+        s = p[col]
+        s = s[s > 0]
+        if not len(s):
+            return None, None
+        cands = s[s == s.max()].index
+        k = min(cands, key=lambda x: (abs(x - sp) if math.isfinite(sp) else 0.0, x))
+        return float(k), float(s.max())
+    sup, sup_oi = top("put_oi")
+    res, res_oi = top("call_oi")
+    return {"support": sup, "resistance": res, "support_oi": sup_oi, "resistance_oi": res_oi}
 
 
-# ================================================================ from the database
-def load_fno_features(con, codes=None, overrides_path=None):
-    """Read futures, corporate actions and cleaned cash prices; return (features, decisions). Read-only."""
-    from core import fno_adjust
-
-    cont, decisions = fno_adjust.load_futures_features(con, codes, overrides_path)
-    return build_fno_features(cont), decisions
+def pcr(c: pd.DataFrame):
+    """Total put open interest over total call open interest; None when there are no calls."""
+    p = oi_by_strike(c)
+    call, put = float(p["call_oi"].sum()), float(p["put_oi"].sum())
+    return put / call if call > 0 else None
 
 
-def load_fno_engine(con, codes=None, overrides_path=None, label: str = "eod", since=None) -> dict:
-    """Everything this step computes, from the database (read-only).
-    Returns {'futures': buildup frame, 'options': per-expiry chain summaries, 'frame': both joined, 'decisions': Step 14 decisions,
-    'notes': list of plain-language remarks}."""
-    from core import adjust, fno_options
+def max_pain(c: pd.DataFrame, spot=None):
+    """The strike that minimises what option BUYERS would collect in total if the expiry settled there: sum over call strikes below it of call OI x distance, plus over put strikes above it of put OI x distance.
+    A tie goes to the strike nearer the spot, then the lower one. None when there is no open interest."""
+    p = oi_by_strike(c)
+    if not len(p) or float(p["call_oi"].sum() + p["put_oi"].sum()) <= 0:
+        return None
+    ks, co, po = p.index.to_numpy(dtype=float), p["call_oi"].to_numpy(dtype=float), p["put_oi"].to_numpy(dtype=float)
+    pain = np.array([(co * np.maximum(k - ks, 0.0)).sum() + (po * np.maximum(ks - k, 0.0)).sum() for k in ks])
+    best = np.flatnonzero(pain == pain.min())
+    sp = _f(spot)
+    pick = min(best, key=lambda i: (abs(ks[i] - sp) if math.isfinite(sp) else 0.0, ks[i]))
+    return float(ks[pick])
 
+
+def atm_iv(c: pd.DataFrame, spot, now: datetime, expiry, rate: float = G.RATE):
+    """The at-the-money implied volatility of one expiry: the mean of the call's and the put's, at the strike nearest the spot among those that have a traded price on both sides (a tie goes to the lower
+    strike). With only one side priced, that one. None when no strike has a usable price, the spot is unknown, or the expiry has no time left."""
+    sp = _f(spot)
+    if not math.isfinite(sp) or sp <= 0:
+        return None
+    T = G.years_to_expiry(now, pd.Timestamp(expiry).date())
+    if T <= 0:
+        return None
+    px = c[c["ltp"] > 0]
+    both = sorted(set(px[px.side == "CE"].strike) & set(px[px.side == "PE"].strike))
+    pool = both or sorted(set(px.strike))
+    if not pool:
+        return None
+    k0 = min(pool, key=lambda k: (abs(k - sp), k))
+    ivs = []
+    for side in ("CE", "PE"):
+        x = px[(px.strike == k0) & (px.side == side)]["ltp"]
+        if len(x):
+            v = G.implied_vol(side, float(x.iloc[0]), sp, float(k0), T, rate)
+            if v is not None:
+                ivs.append(v)
+    return float(np.mean(ivs)) if ivs else None
+
+
+def chain_metrics(g: pd.DataFrame, d: pd.Timestamp, window_pct=WALL_WINDOW_PCT, rate: float = G.RATE):
+    """The figures of one symbol on one day (g = that day's rows): the nearest expiry on or after the day and its spot, walls, PCR and max pain; and the ATM IV of the nearest expiry that still has time left
+    (on the expiry day itself the next one). None when no expiry on or after the day exists."""
+    exps = sorted(pd.Timestamp(e) for e in g["expiry"].dropna().unique() if pd.Timestamp(e) >= d)
+    if not exps:
+        return None
+    near = exps[0]
+    c = g[g["expiry"] == near]
+    sp = c["spot"].dropna()
+    sp = sp[sp > 0]
+    spot = float(sp.median()) if len(sp) else float("nan")
+    out = {"expiry": near, "spot": spot, **oi_walls(c, spot, window_pct), "pcr": pcr(c), "max_pain": max_pain(c, spot)}
+    iv_exp = near if near > d else (exps[1] if len(exps) > 1 else None)
+    now = datetime(d.year, d.month, d.day, 15, 30)
+    out["atm_iv"] = atm_iv(g[g["expiry"] == iv_exp], spot, now, iv_exp, rate) if iv_exp is not None else None
+    return out
+
+
+def daily_metrics(chains: pd.DataFrame, window_pct=WALL_WINDOW_PCT, rate: float = G.RATE) -> pd.DataFrame:
+    """chain_metrics for every symbol and day: columns symbol, date and the figures."""
+    rows = []
+    for (sym, d), g in chains.groupby(["symbol", "date"]):
+        m = chain_metrics(g, d, window_pct, rate)
+        if m is not None:
+            rows.append({"symbol": sym, "date": d, **m})
+    return pd.DataFrame(rows).sort_values(["symbol", "date"]).reset_index(drop=True) if rows else pd.DataFrame(columns=["symbol", "date", "expiry", "spot", "support", "resistance", "support_oi", "resistance_oi", "pcr", "max_pain", "atm_iv"])
+
+
+# ================================================================ trends and ranks
+def trend_state(values, n: int = FLOOR_DAYS) -> str:
+    """'rising' when the last n values never fall and end higher than they began; 'falling' for the mirror; 'flat' when all equal; 'mixed' otherwise; 'unknown' with fewer than n usable values."""
+    v = [float(x) for x in values if _ok(x)][-n:]
+    if len(v) < n:
+        return "unknown"
+    steps = [b - a for a, b in zip(v[:-1], v[1:])]
+    if all(s == 0 for s in steps):
+        return "flat"
+    if all(s >= 0 for s in steps):
+        return "rising"
+    if all(s <= 0 for s in steps):
+        return "falling"
+    return "mixed"
+
+
+def basis_trend(pcts, lookback: int = BASIS_DAYS, tol: float = BASIS_TOL) -> str:
+    """'widening' when today's basis (a fraction of spot) is more than `tol` above the one `lookback` observations earlier, 'narrowing' when more than `tol` below, otherwise 'flat'; 'unknown' with too few."""
+    v = [float(x) for x in pcts if _ok(x)]
+    if len(v) <= lookback:
+        return "unknown"
+    d = v[-1] - v[-1 - lookback]
+    return "widening" if d > tol else ("narrowing" if d < -tol else "flat")
+
+
+def iv_rank(iv, history, min_days: int = IV_RANK_MIN_DAYS):
+    """{'rank', 'percentile', 'days'}: rank = where today's IV sits between the lowest and highest of the saved history (0-100; 50 when they are equal); percentile = the share of saved days at or below it.
+    None with fewer than `min_days` days of history or no IV."""
+    h = [float(x) for x in history if _ok(x)]
+    if not _ok(iv) or len(h) < min_days:
+        return None
+    lo, hi = min(h), max(h)
+    rank = 50.0 if hi == lo else min(max((iv - lo) / (hi - lo) * 100.0, 0.0), 100.0)
+    return {"rank": rank, "percentile": float(np.mean([x <= iv for x in h]) * 100.0), "days": len(h)}
+
+
+def expected_move_pct(iv, days) -> float:
+    """One standard deviation of the move over `days` calendar days, in percent: IV x sqrt(days / 365) x 100."""
+    return float(iv) * math.sqrt(max(float(days), 0.0) / 365.0) * 100.0 if _ok(iv) and _ok(days) else float("nan")
+
+
+# ================================================================ the overview
+def build_overview(chains: pd.DataFrame, futures: pd.DataFrame, asof=None, history_days: int = 30, window_pct=WALL_WINDOW_PCT, rate: float = G.RATE) -> tuple:
+    """(overview table, notes): one row per symbol that has a chain on `asof` (default: the newest day), with every figure in OVERVIEW_COLUMNS. Figures that need data the symbol does not have are empty, and the
+    notes say how many symbols lack what (for example no future stored for the day, or too few days for an IV rank)."""
     notes = []
-    fut, decisions = load_fno_features(con, codes, overrides_path)
-    try:
-        events = adjust.read_table(con)
-    except adjust.AdjustError:
-        events = None
-        notes.append("No corporate_actions table: day-to-day option changes are not checked against bonuses, splits or demergers.")
-    try:
-        opts = fno_options.load_chain_summaries(con, codes, since, events=events)
-    except fno_options.OptionsError as e:
-        opts = pd.DataFrame(columns=fno_options.SUMMARY_COLUMNS)
-        notes.append(str(e))
-    if len(opts) == 0:
-        notes.append("No option-chain snapshots stored: the option columns are blank.")
+    if not len(chains):
+        return pd.DataFrame(columns=OVERVIEW_COLUMNS), ["There are no option chains to work from."]
+    days = sorted(chains["date"].unique())
+    asof = pd.Timestamp(asof) if asof is not None else pd.Timestamp(days[-1])
+    use = [d for d in days if d <= asof][-history_days:]
+    if asof not in use:
+        return pd.DataFrame(columns=OVERVIEW_COLUMNS), [f"No option chain is stored for {asof:%d %b %Y}."]
+    dm = daily_metrics(chains[chains["date"].isin(use)], window_pct, rate)
+    fut = near_futures_series(futures[futures["date"] <= asof]) if len(futures) else pd.DataFrame(columns=["symbol", "date", "expiry", "close", "oi", "price_chg_pct", "oi_chg_pct", "buildup"])
+    rows, no_fut, no_oi = [], 0, 0
+    for sym, h in dm[dm["date"] <= asof].groupby("symbol"):
+        h = h.sort_values("date")
+        today = h[h["date"] == asof]
+        if not len(today):
+            continue
+        t = today.iloc[0]
+        same = h[h["expiry"] == t["expiry"]]
+        prev = same[same["date"] < asof].tail(1)
+        fs = fut[fut["symbol"] == sym].sort_values("date")
+        fday = fs[fs["date"] == asof]
+        bu, streak_n, price_chg, oi_chg, fclose, basis_pct, btrend = "none", 0, float("nan"), float("nan"), float("nan"), float("nan"), "unknown"
+        if len(fday):
+            f0 = fday.iloc[0]
+            price_chg, oi_chg, fclose = _f(f0["price_chg_pct"]), _f(f0["oi_chg_pct"]), _f(f0["close"])
+            bu, streak_n = streak_of(fs[fs["date"] <= asof]["buildup"])
+            if not _ok(oi_chg):
+                no_oi += 1
+            if _ok(fclose) and _ok(t["spot"]) and t["spot"] > 0:
+                basis_pct = (fclose - t["spot"]) / t["spot"]
+                same_f = fs[fs["expiry"] == f0["expiry"]].merge(h[["date", "spot"]], on="date", how="inner")
+                btrend = basis_trend(((same_f["close"] - same_f["spot"]) / same_f["spot"]).tolist())
+        else:
+            no_fut += 1
+        hist_iv = h[h["date"] < asof]["atm_iv"].tolist()
+        ivr = iv_rank(t["atm_iv"], hist_iv)
+        dte = (pd.Timestamp(t["expiry"]) - asof).days
+        rows.append({"symbol": sym, "date": asof, "spot": _f(t["spot"]), "fut_close": fclose, "price_chg_pct": price_chg, "oi_chg_pct": oi_chg, "buildup": bu, "streak": streak_n, "pcr": _f(t["pcr"]), "support": _f(t["support"]),
+                     "resistance": _f(t["resistance"]), "max_pain": _f(t["max_pain"]), "support_shift": (_f(t["support"]) - _f(prev.iloc[0]["support"])) if len(prev) else float("nan"),
+                     "resistance_shift": (_f(t["resistance"]) - _f(prev.iloc[0]["resistance"])) if len(prev) else float("nan"), "floor": trend_state(same["support"].tolist()), "ceiling": trend_state(same["resistance"].tolist()),
+                     "atm_iv": _f(t["atm_iv"]), "iv_rank": ivr["rank"] if ivr else float("nan"), "iv_percentile": ivr["percentile"] if ivr else float("nan"), "iv_days": len([x for x in hist_iv if _ok(x)]),
+                     "basis_pct": basis_pct, "basis_trend": btrend, "expiry": t["expiry"], "days_to_expiry": dte, "em_pct": expected_move_pct(_f(t["atm_iv"]), max(dte, 1))})
+    df = pd.DataFrame(rows, columns=OVERVIEW_COLUMNS).sort_values("symbol").reset_index(drop=True) if rows else pd.DataFrame(columns=OVERVIEW_COLUMNS)
+    if no_fut:
+        notes.append(f"{no_fut} symbol(s) have no future stored for {asof:%d %b %Y}: their buildup, streak and basis are empty.")
+    if no_oi:
+        notes.append(f"{no_oi} symbol(s) have no previous-day open interest to compare with (a first day, a roll day, or no open-interest column): their buildup is empty.")
+    n_hist = int(df["iv_days"].max()) if len(df) else 0
+    if len(df) and not df["iv_rank"].notna().any():
+        notes.append(f"The IV rank is empty: it needs {IV_RANK_MIN_DAYS} days of saved chains and there are {n_hist + 1}.")
+    return df, notes
+
+
+def symbol_history(chains: pd.DataFrame, futures: pd.DataFrame, symbol: str, window_pct=WALL_WINDOW_PCT) -> pd.DataFrame:
+    """One symbol's days in order: the walls, PCR, max pain, ATM IV and spot from its chains, with the near-month future's price change, open-interest change and buildup."""
+    dm = daily_metrics(chains[chains["symbol"] == symbol], window_pct)
+    if not len(dm):
+        return dm
+    fs = near_futures_series(futures[futures["symbol"] == symbol]) if len(futures) else pd.DataFrame(columns=["date", "price_chg_pct", "oi_chg_pct", "buildup"])
+    return dm.merge(fs[["date", "close", "price_chg_pct", "oi_chg_pct", "buildup"]].rename(columns={"close": "fut_close"}), on="date", how="left").sort_values("date").reset_index(drop=True)
+
+
+# ================================================================ the swing verdict
+def swing_verdict(idea: dict, row, hold_days: int = HOLD_DAYS) -> dict:
+    """Score a trade idea against one overview row. idea: direction (+1 long / -1 short), entry, stop, t1, optional t2. row: an overview row (dict or Series) or None.
+    Returns {'verdict', 'score', 'factors': [(name, points, text)]}. See the module text for the four factors and the thresholds."""
+    d = idea.get("direction")
+    E, X, T1, T2 = (_f(idea.get(k)) for k in ("entry", "stop", "t1", "t2"))
+    if d not in (1, -1) or not all(math.isfinite(v) for v in (E, X, T1)) or (T1 - E) * d <= 0 or (E - X) * d <= 0:
+        return {"verdict": "invalid", "score": 0, "factors": [("idea", 0, "The stop must be on the other side of the entry from target 1, and target 1 beyond the entry in the trade's direction.")]}
+    if row is None or (isinstance(row, pd.Series) and row.empty):
+        return {"verdict": "no_data", "score": 0, "factors": [("data", 0, "No F&O data is stored for this symbol on that day.")]}
+    r = dict(row)
+    factors = []
+    bu, n = r.get("buildup"), int(r.get("streak") or 0) if _ok(r.get("streak")) else 0
+    word = bu.replace("_", " ") if isinstance(bu, str) else "none"
+    if bu in SUPPORTIVE[d]:
+        factors.append(("buildup", 1, f"{word.capitalize()} for {n} day(s): it agrees with a {'long' if d == 1 else 'short'}." + (" A run of 3 or more." if n >= STREAK_MIN else "")))
+    elif bu in SUPPORTIVE[-d]:
+        factors.append(("buildup", -1, f"{word.capitalize()} for {n} day(s): it points the other way."))
     else:
-        days = opts["snapshot_date"].nunique()
-        if days < fno_options.HISTORY_MIN:
-            notes.append(f"Only {days} day(s) of option-chain history: IV rank and percentile are blank until {fno_options.HISTORY_MIN} days exist.")
-    return {"futures": fut, "options": opts, "frame": build_fno_frame(fut, opts, label), "decisions": decisions, "notes": notes}
+        factors.append(("buildup", 0, "No buildup signal today (empty or unchanged open interest)."))
+    st = r.get("floor") if d == 1 else r.get("ceiling")
+    label = "support strike" if d == 1 else "resistance strike"
+    good, bad = ("rising", "falling") if d == 1 else ("falling", "rising")
+    factors.append(("floor" if d == 1 else "ceiling", 1 if st == good else (-1 if st == bad else 0), f"The {label} has been {st if st in ('rising', 'falling', 'flat', 'mixed') else 'unknown'} over {FLOOR_DAYS} days."))
+    wall = _f(r.get("resistance") if d == 1 else r.get("support"))
+    wname = "resistance" if d == 1 else "support"
+    if not math.isfinite(wall):
+        factors.append(("wall", 0, f"No {wname} wall is known."))
+    elif (wall - E) * d > 0 and (T1 - wall) * d > 0:
+        factors.append(("wall", -1, f"The {wname} wall at {wall:,.0f} stands between the entry {E:,.0f} and target 1 {T1:,.0f}."))
+    elif (wall - T1) * d >= 0:
+        factors.append(("wall", 1, f"The {wname} wall at {wall:,.0f} is beyond target 1 {T1:,.0f}: the path is clear."))
+    else:
+        factors.append(("wall", 0, f"Price is already past the {wname} wall at {wall:,.0f}."))
+    if factors[-1][1] == 1 and math.isfinite(T2) and (T2 - wall) * d > 0:
+        factors[-1] = (factors[-1][0], 1, factors[-1][2] + f" Target 2 {T2:,.0f} lies beyond that wall.")
+    iv = _f(r.get("atm_iv"))
+    if math.isfinite(iv) and iv > 0:
+        em = E * iv * math.sqrt(hold_days / 365.0)
+        reach = abs(T1 - E) / em if em > 0 else float("inf")
+        pts = 1 if reach <= REACH_EASY else (-1 if reach > REACH_STRETCH else 0)
+        factors.append(("expected move", pts, f"Target 1 is {abs(T1 - E):,.0f} away; one standard move over {hold_days} days is {em:,.0f} (IV {iv * 100:.1f}%): {reach:.1f} times it."))
+    else:
+        factors.append(("expected move", 0, "No implied volatility is known, so the expected move could not be compared."))
+    score = sum(p for _, p, _ in factors)
+    return {"verdict": "supports" if score >= SCORE_SUPPORTS else ("against" if score <= SCORE_AGAINST else "neutral"), "score": score, "factors": factors}
+
+
+def verdict_report(checks: pd.DataFrame, min_n: int = 30, cost_r: float = 0.05) -> pd.DataFrame:
+    """The record of the verdicts against what happened. checks has swing_verdict, label (1 target, 0 not, NaN not known yet) and r_multiple. One row per verdict plus 'all': signals, how many have an outcome,
+    the hit rate, the mean R after an assumed cost, and 'enough' (at least min_n outcomes: below that the figures are noise)."""
+    rows = []
+    for name in list(VERDICTS[:4]) + ["all"]:
+        s = checks if name == "all" else checks[checks["swing_verdict"] == name]
+        lab = s[s["label"].notna()]
+        rows.append({"verdict": name, "signals": int(len(s)), "with_outcome": int(len(lab)), "hit_rate": float(lab["label"].mean()) if len(lab) else float("nan"),
+                     "mean_r_after_cost": float(lab["r_multiple"].mean() - cost_r) if len(lab) else float("nan"), "enough": bool(len(lab) >= min_n)})
+    return pd.DataFrame(rows)

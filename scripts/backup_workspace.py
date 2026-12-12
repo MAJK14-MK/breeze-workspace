@@ -405,6 +405,18 @@ def upload_to_hf(zip_path: Path, repo: str, token: str, api=None, dry_run: bool 
     return {"uploaded": True, "dry_run": False, "path_in_repo": in_repo}
 
 
+def _log_swing_checks(args, root, data):
+    """After a backup: save the swing F&O verdict of the newest signal day (scripts/fno_tools.py log). A failure here is a WARNING; it never changes the backup's own result."""
+    if args.dry_run:
+        return
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import fno_tools
+        fno_tools.main(["log", "--root", str(root)] + (["--data", str(data)] if getattr(args, "data", None) else []))
+    except Exception as e:                                          # noqa: BLE001
+        print(f"WARNING: the swing F&O log step failed ({type(e).__name__}: {str(e)[:160]}). The workspace backup above is complete; run  python scripts/fno_tools.py log  to retry.")
+
+
 def _archive_intraday(args, root, data, out):
     """After a backup: archive the intraday option-chain days (one verified zip per day, uploaded once with --hf). A failure here is a WARNING; it never changes the backup's own result."""
     try:
@@ -477,6 +489,7 @@ def main(argv=None) -> int:
             elif args.dry_run:
                 print("--dry-run only matters together with --hf.")
             _archive_intraday(args, root, data, out)
+            _log_swing_checks(args, root, data)
             return 0
         if target is None:
             raise BackupError(f"There is no backup in {out}. Make one with:  python scripts/backup_workspace.py")

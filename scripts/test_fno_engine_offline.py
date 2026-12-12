@@ -1,669 +1,252 @@
-"""Offline test of core/fno_options.py (implied volatility, expected move, put/call ratio, open-interest walls, max pain) and
-core/fno_engine.py (futures buildup, streaks, basis trend, rollover, the joined frame), plus the trend-label fix.
-No network, no secrets, in-memory database: your real data is never touched.
+"""Offline test of core/fno_engine.py (the F&O engine: buildup, streaks, OI walls, PCR, max pain, rising floor, basis, IV rank, expected move, the overview and the swing verdict). No network, no Breeze, no database.
 
-How the numbers are checked
-  - Black's formula against the textbook worked example (Hull) and against put-call parity; the normal distribution function
-    against scipy where scipy is installed (it is only used by this test, not by the engine);
-  - implied volatility by a round trip: prices are generated from a KNOWN volatility, and the solver must give it back;
-  - the forward from put-call parity against a chain built with a known dividend;
-  - skew and at-the-money volatility against a smile with a known shape;
-  - put/call ratio, walls and max pain against separate plain-loop calculations (and the classic max-pain worked example);
-  - buildup types and streaks against a plain-loop reference;
-  - NO LOOK-AHEAD: values must not change when later data is cut off;
-  - the trend labels on the 32 real rows from your 20 Nov indicator file whose label changes."""
+Every figure is worked out BY HAND from small constructed examples (the arithmetic is in each check's text), and the implied volatilities are checked against the volatility the test PLANTED in the option prices
+(a chain is priced at a known volatility, so the right answer is known before the engine runs). A small world of four symbols over six days - one in a long buildup run with a rising floor, one in a short buildup with a
+falling ceiling, one whose near-month future rolls to the next contract, one with no future at all - checks the whole overview end to end."""
 import math
 import sys
-import time
-import warnings
+from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-# A pandas or numpy warning raised from this project's own code (or from this test) is a failure.
-warnings.filterwarnings("error", module=r"core\.")
-warnings.filterwarnings("error", module=r"__main__")
-
-import duckdb
 import numpy as np
 import pandas as pd
-from core import fno_engine as E
-from core import fno_options as O
-from core import indicators as I
 
-try:                                    # scipy is optional: used only to cross-check the maths
-    from scipy.stats import norm as _norm
-except Exception:                        # pragma: no cover
-    _norm = None
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core import fno_engine as E
+from core import opt_greeks as G
 
 passed = 0
-def check(name, cond):
+def check(name, fn):
+    """fn must return True. A crash inside it fails THIS check (with the reason) instead of crashing the whole test."""
     global passed
-    print(("PASS " if cond else "FAIL ") + name)
-    assert cond, name
+    try:
+        ok, why = bool(fn()), ""
+    except Exception as e:                                           # noqa: BLE001
+        ok, why = False, f"  [crashed: {type(e).__name__}: {str(e)[:90]}]"
+    print(("PASS " if ok else "FAIL ") + name + (why if not ok else ""))
+    assert ok, name + why
     passed += 1
+def close(a, b, tol=1e-9): return a is not None and b is not None and abs(a - b) <= tol
+def nan(x): return x is None or (isinstance(x, float) and math.isnan(x))
+def safely(fn, default=None):
+    try:
+        return fn()
+    except Exception:                                                # noqa: BLE001 - a broken engine must FAIL a named check, not crash the test
+        return default
+def T(s): return pd.Timestamp(s)
 
-NAN = float("nan")
-RF = O.RATE
-T = pd.Timestamp
-def close_to(a, b, tol=1e-9):
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    return a.shape == b.shape and np.array_equal(np.isnan(a), np.isnan(b)) and np.allclose(a[~np.isnan(a)], b[~np.isnan(b)], rtol=tol, atol=tol)
+# ================================================================ 1. buildup and streak
+check("THE FOUR BUILDUPS, by the roadmap's table: price up + OI up = long buildup; price down + OI up = short buildup; price up + OI down = short covering; price down + OI down = long unwinding",
+      lambda: E.buildup_type(1.0, 5.0) == "long_buildup" and E.buildup_type(-1.0, 5.0) == "short_buildup" and E.buildup_type(1.0, -5.0) == "short_covering" and E.buildup_type(-1.0, -5.0) == "long_unwinding")
+check("NO SIGNAL when either change is empty (NaN, None) or exactly zero - a flat day is not a buildup", lambda: all(E.buildup_type(p, o) == "none" for p, o in ((0.0, 5.0), (1.0, 0.0), (float("nan"), 5.0), (1.0, float("nan")), (None, 5.0), (1.0, None), ("x", 1.0))))
+check("STREAK: the run of the same type that ENDS the list: [long, long, short, short, short] is ('short', 3); [short, long, long] is ('long', 2); a 'none' last day breaks it to ('none', 0); an empty list is ('none', 0); a single day is a streak of 1",
+      lambda: E.streak_of(["long_buildup", "long_buildup", "short_buildup", "short_buildup", "short_buildup"]) == ("short_buildup", 3) and E.streak_of(["short_buildup", "long_buildup", "long_buildup"]) == ("long_buildup", 2)
+      and E.streak_of(["long_buildup", "none"]) == ("none", 0) and E.streak_of([]) == ("none", 0) and E.streak_of(["short_covering"]) == ("short_covering", 1) and E.streak_of(["long_buildup", "none", "long_buildup"]) == ("long_buildup", 1))
 
-# ================================================================ 1. Black's formula and the solver
-S0, K0, T0, SG0, R0 = 42.0, 40.0, 0.5, 0.20, 0.10                # Hull's worked example: call 4.76, put 0.81
-F0 = S0 * math.exp(R0 * T0)
-c0, p0 = O.black_price(F0, K0, T0, SG0, True, R0), O.black_price(F0, K0, T0, SG0, False, R0)
-check("Black's formula reproduces the textbook example (call 4.759, put 0.808 in the book)", abs(c0 - 4.759) < 0.001 and abs(p0 - 0.808) < 0.002)
-check("put-call parity holds exactly: C - P = DF x (F - K)", abs((c0 - p0) - math.exp(-R0 * T0) * (F0 - K0)) < 1e-12)
-check("a call can not be worth more than the discounted forward, nor a put more than the discounted strike", c0 < math.exp(-R0 * T0) * F0 and p0 < math.exp(-R0 * T0) * K0)
-check("zero volatility gives the discounted intrinsic value", abs(O.black_price(50.0, 40.0, 0.5, 0.0, True, 0.05) - math.exp(-0.025) * 10.0) < 1e-12 and O.black_price(30.0, 40.0, 0.5, 0.0, True, 0.05) == 0.0)
-check("prices rise with volatility and with time", O.black_price(100, 100, 0.25, 0.3, True) > O.black_price(100, 100, 0.25, 0.2, True) and O.black_price(100, 100, 0.5, 0.2, False) > O.black_price(100, 100, 0.25, 0.2, False))
-check("bad input gives NaN, never an exception or an infinity", all(np.isnan(O.black_price(*a, True)) for a in ((-1, 100, 1, .2), (100, 0, 1, .2), (100, 100, -1, .2), (100, 100, 1, -.2), (NAN, 100, 1, .2))))
-check("arrays and scalars give the same numbers", np.allclose(O.black_price(np.array([100.0, 110.0]), 100.0, 0.25, 0.2, np.array([True, False])), [O.black_price(100.0, 100.0, 0.25, 0.2, True), O.black_price(110.0, 100.0, 0.25, 0.2, False)]))
-x = np.linspace(-37, 8, 4501)
-if _norm is not None:
-    check("the normal distribution function agrees with scipy to relative 1e-12 from -37 to 8 (the lower tail included)", float((np.abs(O._ncdf(x) - _norm.cdf(x)) / np.maximum(_norm.cdf(x), 1e-300)).max()) < 1e-12)
-check("the normal distribution function: N(0) = 0.5, N(-x) + N(x) = 1, increasing", abs(O._ncdf(0.0) - 0.5) < 1e-15 and np.allclose(O._ncdf(x) + O._ncdf(-x), 1.0, atol=1e-15) and (np.diff(O._ncdf(x)) >= 0).all())
-check("delta against the forward matches a finite difference of the price (call and put)",
-      all(abs(O.black_delta(F, K, T_, s, c, 0.065) - (O.black_price(F + 1e-3, K, T_, s, c, 0.065) - O.black_price(F - 1e-3, K, T_, s, c, 0.065)) / 2e-3) < 1e-7
-          for F, K, T_, s, c in ((1000, 1020, 0.1, 0.3, True), (1000, 950, 0.1, 0.3, False), (500, 500, 0.5, 0.2, True), (500, 450, 0.02, 0.5, False))))
-check("a deep out-of-the-money call has delta near 0 and a deep in-the-money call near the discount factor", O.black_delta(1000, 1500, 0.1, 0.2, True) < 1e-6 and abs(O.black_delta(1000, 500, 0.1, 0.2, True) - math.exp(-0.065 * 0.1)) < 1e-6)
+# ================================================================ 2. the near-month future
+def fut(rows): return pd.DataFrame(rows, columns=["date", "symbol", "expiry", "close", "oi", "volume"]).assign(date=lambda d: pd.to_datetime(d["date"]), expiry=lambda d: pd.to_datetime(d["expiry"]))
+DEC, JAN = "2026-12-05", "2026-12-29"
+FUT = fut([("2026-12-01", "A", DEC, 100.0, 1000.0, 1), ("2026-12-01", "A", JAN, 101.0, 500.0, 1),
+           ("2026-12-02", "A", DEC, 102.0, 1100.0, 1), ("2026-12-02", "A", JAN, 103.0, 500.0, 1),
+           ("2026-12-03", "A", DEC, 101.0, 1210.0, 1), ("2026-12-03", "A", JAN, 102.0, 500.0, 1),
+           ("2026-12-04", "A", DEC, 103.0, 1089.0, 1), ("2026-12-04", "A", JAN, 104.0, 500.0, 1),
+           ("2026-12-05", "A", DEC, 100.0, 980.1, 1), ("2026-12-05", "A", JAN, 101.0, 500.0, 1),
+           ("2026-12-08", "A", JAN, 104.0, 600.0, 1)])
+NS = safely(lambda: E.near_futures_series(FUT), pd.DataFrame())
+def row(d): return NS[NS["date"] == T(d)].iloc[0]
+check("THE NEAR MONTH is the nearest contract that has not expired (expiry on or after the day, so the expiry day itself still counts): 6 rows for A, from the December contract until 5 Dec, then January; the January rows alongside it are not used",
+      lambda: len(NS) == 6 and list(NS["expiry"].dt.strftime("%m-%d")) == ["12-05"] * 5 + ["12-29"] and row("2026-12-05")["close"] == 100.0 and row("2026-12-08")["close"] == 104.0)
+check("THE CHANGES, by hand, against the SAME contract's previous day: 2 Dec price 102/100 - 1 = +2%, open interest 1100/1000 - 1 = +10%: long buildup; 3 Dec 101/102 - 1 = -0.9804%, OI +10%: short buildup; 4 Dec 103/101 - 1 = +1.9802%, OI 1089/1210 - 1 = -10%: short covering; 5 Dec 100/103 - 1 = -2.9126%, OI -10%: long unwinding",
+      lambda: close(row("2026-12-02")["price_chg_pct"], 2.0, 1e-9) and close(row("2026-12-02")["oi_chg_pct"], 10.0, 1e-9) and row("2026-12-02")["buildup"] == "long_buildup" and close(row("2026-12-03")["price_chg_pct"], (101 / 102 - 1) * 100, 1e-9) and row("2026-12-03")["buildup"] == "short_buildup"
+      and close(row("2026-12-04")["price_chg_pct"], (103 / 101 - 1) * 100, 1e-9) and close(row("2026-12-04")["oi_chg_pct"], -10.0, 1e-9) and row("2026-12-04")["buildup"] == "short_covering" and close(row("2026-12-05")["price_chg_pct"], (100 / 103 - 1) * 100, 1e-9) and row("2026-12-05")["buildup"] == "long_unwinding")
+check("THE FIRST DAY HAS NO CHANGE and THE ROLL DAY HAS NONE: 1 Dec (no previous day) and 8 Dec (the near month rolled from December to January: their open interest can not be compared) have empty changes and no buildup", lambda: nan(row("2026-12-01")["price_chg_pct"]) and row("2026-12-01")["buildup"] == "none" and nan(row("2026-12-08")["price_chg_pct"]) and nan(row("2026-12-08")["oi_chg_pct"]) and row("2026-12-08")["buildup"] == "none")
+check("A PREVIOUS DAY WITH NO OPEN INTEREST (zero or missing) gives no open-interest change and no buildup (never a division by zero); the price change is still there",
+      lambda: (lambda n: nan(n.iloc[1]["oi_chg_pct"]) and n.iloc[1]["buildup"] == "none" and close(n.iloc[1]["price_chg_pct"], 1.0, 1e-9))(E.near_futures_series(fut([("2026-12-01", "Z", JAN, 100.0, 0.0, 1), ("2026-12-02", "Z", JAN, 101.0, 50.0, 1)]))) and nan(E.near_futures_series(fut([("2026-12-01", "Z", JAN, 100.0, float("nan"), 1), ("2026-12-02", "Z", JAN, 101.0, 50.0, 1)])).iloc[1]["oi_chg_pct"]))
+ZC = safely(lambda: E.near_futures_series(fut([("2026-12-01", "Z", JAN, 0.0, 10.0, 1), ("2026-12-02", "Z", JAN, 5.0, 11.0, 1)])), pd.DataFrame(columns=["price_chg_pct", "oi_chg_pct", "buildup"]))
+check("A PREVIOUS CLOSE OF ZERO gives no price change and no buildup - never infinity: the second day's price change is empty (not inf) and its buildup is 'none' although the open interest rose 10%", lambda: len(ZC) == 2 and nan(ZC.iloc[1]["price_chg_pct"]) and not np.isinf(ZC["price_chg_pct"].astype(float)).any() and close(ZC.iloc[1]["oi_chg_pct"], 10.0, 1e-9) and ZC.iloc[1]["buildup"] == "none")
+check("SYMBOLS ARE SEPARATE (the second symbol's first row has no change although the first symbol has a row the day before); contracts already expired on the day are ignored; an empty table gives an empty result",
+      lambda: (lambda n: nan(n[(n.symbol == "B")].iloc[0]["price_chg_pct"]) and len(n[n.symbol == "B"]) == 1)(E.near_futures_series(fut([("2026-12-01", "A", JAN, 100.0, 10.0, 1), ("2026-12-02", "A", JAN, 101.0, 11.0, 1), ("2026-12-02", "B", JAN, 50.0, 5.0, 1), ("2026-12-02", "B", "2026-12-01", 49.0, 5.0, 1)])))
+      and len(E.near_futures_series(fut([]))) == 0 and len(E.near_futures_series(fut([("2026-12-10", "A", "2026-12-01", 1.0, 1.0, 1)]))) == 0)
 
-rng = np.random.default_rng(11)
-n = 40000
-Fv = rng.uniform(50, 5000, n); Kv = Fv * rng.uniform(0.8, 1.2, n); Tv = rng.uniform(1, 120, n) / 365; sv = rng.uniform(0.08, 1.5, n); cv = rng.random(n) < 0.5
-pv = O.black_price(Fv, Kv, Tv, sv, cv, RF)
-iv = O.implied_vols(pv, Fv, Kv, Tv, cv, RF)
-otm = np.where(cv, Kv >= Fv, Kv <= Fv)
-usable = otm & (pv >= O.MIN_PRICE)
-check(f"ROUND TRIP: {int(usable.sum()):,} out-of-the-money options priced from a known volatility all give it back to 1e-9",
-      bool(np.isfinite(iv[usable]).all()) and float(np.abs(iv[usable] - sv[usable]).max()) < 1e-9)
-_df = np.exp(-RF * Tv); _intr = _df * np.where(cv, np.maximum(Fv - Kv, 0.0), np.maximum(Kv - Fv, 0.0))
-_itm = ~otm & ((pv - _intr) / pv >= 0.01)
-check("in-the-money options whose price is at least 1% time value are recovered to 1e-9 too (below that the price carries no information about volatility, and the engine does not use them)",
-      bool(np.isfinite(iv[_itm]).all()) and float(np.abs(iv[_itm] - sv[_itm]).max()) < 1e-9)
-o1 = O.implied_vol(float(pv[0]), float(Fv[0]), float(Kv[0]), float(Tv[0]), bool(cv[0]), RF)
-check("the scalar solver agrees with the array solver", (o1 is None and not np.isfinite(iv[0])) or abs(o1 - iv[0]) < 1e-12)
-if _norm is not None:
-    from scipy.optimize import brentq
-    idx = np.flatnonzero(usable)[:300]
-    ref = [brentq(lambda s, i=i: O.black_price(Fv[i], Kv[i], Tv[i], s, cv[i], RF) - pv[i], 0.005, 4.0, xtol=1e-13) for i in idx]
-    check("the bisection agrees with scipy's Brent root finder on 300 options", float(np.abs(np.array(ref) - iv[idx]).max()) < 1e-9)
-_floor = math.exp(-RF * 0.1) * 10.0
-check("a price at or below the discounted intrinsic floor (9.935 here) has no implied volatility, one just above it does",
-      O.implied_vol(_floor, 100.0, 90.0, 0.1, True) is None and O.implied_vol(_floor * 0.99, 100.0, 90.0, 0.1, True) is None and O.implied_vol(_floor + 0.05, 100.0, 90.0, 0.1, True) is not None)
-check("a price at or above the upper bound has none either", O.implied_vol(math.exp(-0.0065) * 100.0, 100.0, 90.0, 0.1, True) is None and O.implied_vol(500.0, 100.0, 90.0, 0.1, True) is None)
-check("zero, negative, missing and impossible inputs give None", all(O.implied_vol(*a) is None for a in ((0.0, 100, 100, .1, True), (-1.0, 100, 100, .1, True), (NAN, 100, 100, .1, True), (5.0, 100, 100, 0.0, True), (5.0, 100, 0.0, .1, True), (5.0, -100, 100, .1, True))))
-check("a volatility outside the 1% to 300% bounds has none (a 4000% price, a 0.1% price)", O.implied_vol(O.black_price(100, 100, 0.25, 4.0, True), 100.0, 100.0, 0.25, True) is None and O.implied_vol(O.black_price(100, 100, 0.25, 0.001, True) + 1e-6, 100.0, 100.0, 0.25, True) is None)
-mono = np.array([O.implied_vol(p, 100.0, 100.0, 0.25, True) for p in np.linspace(1.0, 9.0, 40)])
-check("a higher price always means a higher volatility", (np.diff(mono) > 0).all())
-check("empty arrays are fine", len(O.implied_vols(np.array([]), 100.0, 100.0, 0.25, True)) == 0)
+# ================================================================ 3. one day's chain: walls, PCR, max pain
+def chain(rows): return pd.DataFrame(rows, columns=["strike", "side", "oi"]).assign(date=T("2026-12-07"), symbol="X", expiry=T(JAN), ltp=np.nan, spot=100.0)
+C1 = chain([(90, "CE", 100), (90, "PE", 700), (100, "CE", 300), (100, "PE", 400), (110, "CE", 600), (110, "PE", 50)])
+check("THE OI WALLS, by hand: the most put open interest is at 90 (700) - the support; the most call open interest is at 110 (600) - the resistance", lambda: E.oi_walls(C1, 100.0) == {"support": 90.0, "resistance": 110.0, "support_oi": 700.0, "resistance_oi": 600.0})
+check("THE WALL WINDOW: with a spot of 100 and a window of +-5% only the strike 100 is considered (support 100 with 400, resistance 100 with 300); a stale far strike (150, with 9,000 call open interest) is ignored inside the default 15% window and counted when the window is switched off",
+      lambda: E.oi_walls(C1, 100.0, 0.05) == {"support": 100.0, "resistance": 100.0, "support_oi": 400.0, "resistance_oi": 300.0} and E.oi_walls(pd.concat([C1, chain([(150, "CE", 9000)])]), 100.0)["resistance"] == 110.0 and E.oi_walls(pd.concat([C1, chain([(150, "CE", 9000)])]), 100.0, None)["resistance"] == 150.0)
+check("A TIE goes to the strike NEARER THE SPOT, then to the lower strike: equal put open interest at 90 and 110 with the spot at 105 gives 110; at a spot of 100 (equally near) it gives 90",
+      lambda: E.oi_walls(chain([(90, "PE", 500), (110, "PE", 500)]), 105.0, None)["support"] == 110.0 and E.oi_walls(chain([(90, "PE", 500), (110, "PE", 500)]), 100.0, None)["support"] == 90.0)
+check("NO OPEN INTEREST gives no wall (None), never 0 or an error: an all-empty chain, an empty table, and a chain with only calls (no support)", lambda: E.oi_walls(chain([(90, "CE", float("nan")), (90, "PE", float("nan"))]), 100.0) == {"support": None, "resistance": None, "support_oi": None, "resistance_oi": None}
+      and E.oi_walls(chain([]), 100.0)["support"] is None and E.oi_walls(chain([(100, "CE", 50)]), 100.0) == {"support": None, "resistance": 100.0, "support_oi": None, "resistance_oi": 50.0})
+check("THE PUT/CALL RATIO, by hand: puts 700 + 400 + 50 = 1,150 over calls 100 + 300 + 600 = 1,000 = 1.15; no calls gives None", lambda: close(E.pcr(C1), 1.15) and E.pcr(chain([(100, "PE", 50)])) is None and E.pcr(chain([])) is None)
+check("MAX PAIN, by hand (strikes 90, 100, 110; call OI 100, 300, 600; put OI 700, 400, 50): settling at 90 costs option buyers 400 x 10 + 50 x 20 = 5,000; at 100 it costs 100 x 10 + 50 x 10 = 1,500; at 110 it costs 100 x 20 + 300 x 10 = 5,000: the minimum is at 100",
+      lambda: E.max_pain(C1, 100.0) == 100.0 and E.max_pain(chain([(100, "CE", 0), (100, "PE", 0)])) is None and E.max_pain(chain([])) is None)
+CA = chain([(90, "CE", 500), (100, "CE", 100), (110, "CE", 100), (90, "PE", 100), (100, "PE", 100), (110, "PE", 100)])
+check("MAX PAIN ON AN UNBALANCED CHAIN, by hand (call OI 500, 100, 100 and put OI 100, 100, 100 at 90, 100, 110): settling at 90 costs the put buyers 100 x 10 + 100 x 20 = 3,000 (no calls below it); at 100 it costs the call buyers 500 x 10 = 5,000 plus the put buyers 100 x 10 = 1,000 = 6,000; at 110 it costs the call buyers 500 x 20 + 100 x 10 = 11,000: the minimum is 3,000 at 90 (a chain with calls and puts the wrong way round would answer 100)", lambda: E.max_pain(CA, 100.0) == 90.0 and E.max_pain(CA, 110.0) == 90.0)
+check("MAX PAIN WITH A TIE, by hand: calls 100 at strike 100 and puts 100 at strike 110: settling at 100 costs the put buyers 100 x 10 = 1,000 and at 110 costs the call buyers 100 x 10 = 1,000 - a tie - so the strike NEARER THE SPOT is chosen: a spot of 108 gives 110, a spot of 101 gives 100",
+      lambda: E.max_pain(chain([(100, "CE", 100), (110, "PE", 100)]), 108.0) == 110.0 and E.max_pain(chain([(100, "CE", 100), (110, "PE", 100)]), 101.0) == 100.0)
+check("one strike alone is its own max pain; a strike present twice (two rows) adds its open interest", lambda: E.max_pain(chain([(100, "CE", 10), (100, "PE", 10)]), 100.0) == 100.0 and E.oi_walls(chain([(100, "PE", 100), (100, "PE", 250), (90, "PE", 300)]), 100.0)["support"] == 100.0)
 
-# ================================================================ 2. chains built from a known volatility
-def make_chain(code="STK", snap="2026-12-08", expiry="2026-12-29", spot=1000.0, div=0.0, smile=None, step=2.5, n_each=40, label="eod",
-               oi_fn=None, stale_fn=None, tick=0.0, vol_fn=None, drop=None, oichg_fn=None):
-    snap_d, exp_d = T(snap), T(expiry)
-    dte = (exp_d - snap_d).days
-    t = max(dte, O.MIN_DAYS) / 365.0
-    F = spot * math.exp(RF * t) - div
-    atm = round(F / step) * step
-    ks = atm + step * np.arange(-n_each, n_each + 1)
-    sg = np.array([(smile or (lambda m: 0.25))(k / F) for k in ks])
+# ================================================================ 4. implied volatility from a chain
+def priced(spot, iv, d="2026-12-07", expiry=JAN, strikes=(90.0, 95.0, 100.0, 105.0, 110.0), drop=()):
+    t = (T(expiry) - T(d)).days / 365.0
+    rows = [{"date": T(d), "symbol": "X", "expiry": T(expiry), "strike": k, "side": s, "oi": 100.0, "ltp": G.bs_price(s, spot, k, t, iv, G.RATE), "spot": spot} for k in strikes for s in ("CE", "PE") if (k, s) not in drop]
+    return pd.DataFrame(rows)
+NOW = datetime(2026, 12, 7, 15, 30)
+check("THE AT-THE-MONEY IV RECOVERS THE VOLATILITY THE PRICES WERE BUILT WITH: a chain priced at 18%, spot 101, 22 days out, gives 0.18 to 1e-7 (the strike nearest the spot is 100: its call and put volatilities are averaged)", lambda: close(E.atm_iv(priced(101.0, 0.18), 101.0, NOW, JAN), 0.18, 1e-7))
+check("ONLY ONE SIDE PRICED at the nearest strike: the available side is used (still 0.18); a strike with a price on only one side is skipped in favour of one with both; a price of zero is not a price",
+      lambda: close(E.atm_iv(priced(101.0, 0.18, drop=[(100.0, "PE")]), 101.0, NOW, JAN), 0.18, 1e-7) and close(E.atm_iv(priced(101.0, 0.18).assign(ltp=lambda d: d["ltp"].where(~((d.strike == 100.0) & (d.side == "CE")), 0.0)), 101.0, NOW, JAN), 0.18, 1e-7)
+      and E.atm_iv(priced(101.0, 0.18).assign(ltp=0.0), 101.0, NOW, JAN) is None)
+TWO = pd.concat([priced(102.5, 0.20, strikes=(100.0,)), priced(102.5, 0.30, strikes=(105.0,))])
+check("A TIE BETWEEN TWO STRIKES EQUALLY NEAR THE SPOT goes to the LOWER one: strike 100 priced at 20% and strike 105 priced at 30%, with the spot at 102.5, gives 0.20; with the spot at 102.6 the 105 strike is nearer and the answer is 0.30",
+      lambda: close(E.atm_iv(TWO, 102.5, NOW, JAN), 0.20, 1e-7) and close(E.atm_iv(pd.concat([priced(102.6, 0.20, strikes=(100.0,)), priced(102.6, 0.30, strikes=(105.0,))]), 102.6, NOW, JAN), 0.30, 1e-7))
+ZERO_CE = pd.concat([priced(101.0, 0.18, strikes=(105.0,)), priced(101.0, 0.30, strikes=(100.0,)).assign(ltp=lambda d: d["ltp"].where(d["side"] != "CE", 0.0))])
+check("A STRIKE WHOSE CALL HAS NO TRADED PRICE (0) IS NOT AT-THE-MONEY, even though it is the nearest: strike 100 (call price 0, put priced at 30%) is skipped, and strike 105 (both sides priced at 18%) gives 0.18 - had the zero been taken as a price the nearest strike would have answered 0.30", lambda: close(E.atm_iv(ZERO_CE, 101.0, NOW, JAN), 0.18, 1e-7))
+CALLS_ONLY = priced(101.0, 0.18).query("side == 'CE'")
+check("WHEN NO STRIKE HAS BOTH SIDES PRICED the nearest strike with any price is used: a chain of calls only gives 0.18 from the 100 call", lambda: close(E.atm_iv(CALLS_ONLY, 101.0, NOW, JAN), 0.18, 1e-7))
+check("NO IV when it can not be known: the expiry day itself (no time left), an expiry already past, an unknown or zero spot, an empty chain", lambda: E.atm_iv(priced(101.0, 0.18, d="2026-12-29"), 101.0, datetime(2026, 12, 29, 15, 30), JAN) is None and E.atm_iv(priced(101.0, 0.18), 101.0, datetime(2027, 1, 5, 15, 30), JAN) is None
+      and E.atm_iv(priced(101.0, 0.18), float("nan"), NOW, JAN) is None and E.atm_iv(priced(101.0, 0.18), 0.0, NOW, JAN) is None and E.atm_iv(priced(101.0, 0.18).iloc[0:0], 101.0, NOW, JAN) is None)
+g2 = pd.concat([priced(101.0, 0.18, expiry="2026-12-08"), priced(101.0, 0.25, expiry=JAN)])
+m2 = E.chain_metrics(g2, T("2026-12-07"))
+check("CHAIN METRICS use the nearest expiry (8 Dec) for the walls and the PCR and the same expiry for the IV (18%); on the expiry day itself the walls still come from the expiring contract but the IV comes from the NEXT expiry (25%), because the expiring one has no time left",
+      lambda: m2["expiry"] == T("2026-12-08") and close(m2["atm_iv"], 0.18, 1e-7) and (lambda m3: m3["expiry"] == T("2026-12-08") and close(m3["atm_iv"], 0.25, 1e-6))(E.chain_metrics(pd.concat([priced(101.0, 0.18, d="2026-12-08", expiry="2026-12-08"), priced(101.0, 0.25, d="2026-12-08", expiry=JAN)]), T("2026-12-08")))
+      and E.chain_metrics(priced(101.0, 0.18, expiry="2026-12-01"), T("2026-12-07")) is None)
+
+# ================================================================ 5. trends, rank and expected move
+check("THE FLOOR STATE over the last 3 values: rising (90, 95, 95: never falls, ends higher), falling (100, 95, 95), flat (90, 90, 90), mixed (90, 100, 95), unknown with fewer than 3 usable values (empty values are skipped); only the LAST 3 count (a fall earlier does not matter)",
+      lambda: E.trend_state([90, 95, 95]) == "rising" and E.trend_state([100, 95, 95]) == "falling" and E.trend_state([90, 90, 90]) == "flat" and E.trend_state([90, 100, 95]) == "mixed" and E.trend_state([90, 95]) == "unknown" and E.trend_state([90, float("nan"), 95, 100]) == "rising"
+      and E.trend_state([200, 90, 95, 100]) == "rising" and E.trend_state([None, None, 90]) == "unknown" and E.trend_state([90, 95, 100, 105], n=4) == "rising")
+check("THE BASIS TREND over 3 observations (fractions of the spot): 0.003 now against 0.001 three observations ago is widening (+0.002 beyond the 0.0005 tolerance); 0.0010 against 0.0020 is narrowing, while a fall of only 0.0003 (0.0010 against 0.0013) is inside the tolerance and flat; a change exactly equal to the tolerance is flat (0.5 against 0 with a tolerance of 0.5) and one just beyond it is not (tolerance 0.49: widening); fewer than 4 observations is unknown",
+      lambda: E.basis_trend([0.001, 0.002, 0.003, 0.003]) == "widening" and E.basis_trend([0.0020, 0.0018, 0.0015, 0.0010]) == "narrowing" and E.basis_trend([0.0013, 0.0012, 0.0011, 0.0010]) == "flat" and E.basis_trend([0.0, 0.0, 0.0, 0.5], tol=0.5) == "flat" and E.basis_trend([0.0, 0.0, 0.0, 0.5], tol=0.49) == "widening" and E.basis_trend([0.001, 0.002, 0.003]) == "unknown")
+HIST = [(10 + i) / 100 for i in range(20)]
+r1 = E.iv_rank(20 / 100, HIST)
+check("THE IV RANK, by hand: 20 saved days from 0.10 to 0.29 and today's 0.20: rank = (0.20 - 0.10) / (0.29 - 0.10) = 52.63; percentile = the 11 days at or below 0.20 (0.10 to 0.20) out of 20 = 55%; today above the highest is rank 100 and below the lowest is 0; all history equal gives 50",
+      lambda: close(r1["rank"], 100 * 0.10 / 0.19, 1e-9) and close(r1["percentile"], 55.0) and r1["days"] == 20 and E.iv_rank(0.5, HIST)["rank"] == 100.0 and E.iv_rank(0.01, HIST)["rank"] == 0.0 and E.iv_rank(0.2, [0.2] * 20)["rank"] == 50.0)
+check("THE IV RANK NEEDS 20 DAYS: 19 saved days give None (the roadmap: for stocks it needs months of saved data), 20 give a rank; empty values in the history are not counted as days; no IV today gives None", lambda: E.iv_rank(0.2, HIST[:19]) is None and E.iv_rank(0.2, HIST[:19] + [float("nan")]) is None and E.iv_rank(0.2, HIST[:19] + [None, 0.3]) is not None and E.iv_rank(None, HIST) is None and E.iv_rank(float("nan"), HIST) is None)
+check("THE EXPECTED MOVE, by hand: 20% IV over 15 days is 0.20 x sqrt(15 / 365) x 100 = 4.0544%; over 0 or negative days it is 0; no IV gives NaN", lambda: close(E.expected_move_pct(0.20, 15), 20 * math.sqrt(15 / 365), 1e-9) and round(E.expected_move_pct(0.20, 15), 4) == 4.0544 and E.expected_move_pct(0.2, 0) == 0.0 and E.expected_move_pct(0.2, -3) == 0.0 and math.isnan(E.expected_move_pct(None, 5)))
+
+# ================================================================ 6. a small world, end to end
+DAYS = pd.to_datetime(["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14"])
+EXP = T("2026-12-29")
+def day_chain(sym, d, spot, sup, res, iv=0.20, expiry=EXP):
+    t = (expiry - d).days / 365.0
+    return [{"date": d, "symbol": sym, "expiry": expiry, "strike": k, "side": s, "ltp": G.bs_price(s, spot, k, t, iv, G.RATE), "spot": spot,
+             "oi": float(100 + (800 if (s == "PE" and k == sup) else 0) + (600 if (s == "CE" and k == res) else 0))} for k in (90.0, 100.0, 110.0) for s in ("CE", "PE")]
+BASIS = [0.002, 0.002, 0.003, 0.004, 0.005, 0.006]
+UPF, DNF = [100, 101, 102, 103, 104, 105], [100, 99, 98, 97, 96, 95]
+UPS = [UPF[i] / (1 + BASIS[i]) for i in range(6)]
+rows_c, rows_f = [], []
+for i, d in enumerate(DAYS):
+    rows_c += day_chain("UP", d, UPS[i], [90, 90, 90, 90, 90, 100][i], 110)
+    rows_c += day_chain("DN", d, DNF[i] / 1.001, 90, [110, 110, 110, 110, 110, 100][i])
+    rows_c += day_chain("RL", d, 100.0, 90, 110)
+    rows_c += day_chain("NOF", d, 100.0, 90, 110)
+    rows_f += [(d, "UP", EXP, float(UPF[i]), 1000.0 + 100 * i, 1), (d, "DN", EXP, float(DNF[i]), 1000.0 + 100 * i, 1)]
+    if i <= 3:
+        rows_f += [(d, "RL", T("2026-12-10"), 100.0 + i, 1000.0, 1), (d, "RL", EXP, 101.0 + i, 500.0, 1)]
+rows_f += [(DAYS[4], "RL", EXP, 104.0, 700.0, 1), (DAYS[5], "RL", EXP, 105.0, 770.0, 1)]
+CH = pd.DataFrame(rows_c)
+FU = fut(rows_f)
+OV, NOTES = safely(lambda: E.build_overview(CH, FU), (pd.DataFrame(columns=E.OVERVIEW_COLUMNS), ["(crashed)"]))
+def ov(sym, df=None):
+    d = OV if df is None else df
+    return d[d.symbol == sym].iloc[0]
+check("THE OVERVIEW HAS ONE ROW PER SYMBOL on the newest day (14 Dec), in the documented columns and in symbol order", lambda: list(OV.columns) == E.OVERVIEW_COLUMNS and list(OV["symbol"]) == ["DN", "NOF", "RL", "UP"] and (OV["date"] == T("2026-12-14")).all())
+u = ov("UP")
+check("UP, THE LONG-BUILDUP SYMBOL, by hand: price rose every day and open interest rose every day, so a LONG BUILDUP of 5 days (the first day has no change); today's price change 105/104 - 1 = +0.9615%, open interest 1500/1400 - 1 = +7.1429%; the future closes at 105",
+      lambda: u["buildup"] == "long_buildup" and u["streak"] == 5 and close(u["price_chg_pct"], (105 / 104 - 1) * 100, 1e-9) and close(u["oi_chg_pct"], (1500 / 1400 - 1) * 100, 1e-9) and u["fut_close"] == 105.0)
+check("UP'S WALLS: put open interest peaks at 100 (900) so the support is 100 and moved UP 10 from 90 the day before; the call peak stays at 110 (700) so the resistance is 110 and did not move; the support was 90, 90, 100 over the last 3 days: a RISING FLOOR; the resistance never moved: a FLAT ceiling",
+      lambda: u["support"] == 100.0 and u["support_shift"] == 10.0 and u["resistance"] == 110.0 and u["resistance_shift"] == 0.0 and u["floor"] == "rising" and u["ceiling"] == "flat")
+check("UP'S PCR AND MAX PAIN, by hand: puts 100 + 900 + 100 = 1,100 over calls 100 + 100 + 700 = 900 = 1.2222; settling at 90 costs 9,000 + 2,000 = 11,000, at 100 costs 1,000 + 1,000 = 2,000, at 110 costs 2,000 + 1,000 = 3,000: max pain 100", lambda: close(u["pcr"], 1100 / 900, 1e-12) and u["max_pain"] == 100.0)
+check("UP'S IMPLIED VOLATILITY is the 20% its prices were built with; its IV RANK IS EMPTY (only 5 earlier days are saved, 20 are needed) and the overview says how many days it has; its expiry is 29 Dec, 15 days away, and the expected move to it is 20% x sqrt(15 / 365) = 4.0544%",
+      lambda: close(u["atm_iv"], 0.20, 1e-7) and nan(u["iv_rank"]) and nan(u["iv_percentile"]) and u["iv_days"] == 5 and u["expiry"] == EXP and u["days_to_expiry"] == 15 and close(u["em_pct"], 20 * math.sqrt(15 / 365), 1e-6))
+check("UP'S BASIS, by hand: the future's premium over the spot rose from 0.2% to 0.6% over the 4 days of the same contract: today's basis is (105 - 105/1.006) / (105/1.006) = 0.006, and 0.006 against 0.003 three days earlier is WIDENING", lambda: close(u["basis_pct"], 0.006, 1e-9) and u["basis_trend"] == "widening")
+d = ov("DN")
+check("DN, THE SHORT-BUILDUP SYMBOL: price fell and open interest rose every day: a SHORT BUILDUP of 5 days; the resistance dropped from 110 to 100 today (shift -10) after 110, 110: a FALLING CEILING; the support held at 90 (a flat floor); the basis stayed at 0.1%: flat",
+      lambda: d["buildup"] == "short_buildup" and d["streak"] == 5 and close(d["price_chg_pct"], (95 / 96 - 1) * 100, 1e-9) and d["resistance"] == 100.0 and d["resistance_shift"] == -10.0 and d["ceiling"] == "falling" and d["support"] == 90.0 and d["floor"] == "flat" and d["basis_trend"] == "flat")
+r = ov("RL")
+check("RL, WHOSE NEAR MONTH ROLLED: its December contract expired on 10 Dec; on 11 Dec the near month became the next contract (no change that day), and on 14 Dec the change is measured against 11 Dec's same contract: price 105/104 - 1, open interest 770/700 - 1 = +10%: a long buildup of 1 day (the roll day broke the run)",
+      lambda: r["buildup"] == "long_buildup" and r["streak"] == 1 and close(r["oi_chg_pct"], 10.0, 1e-9) and close(r["fut_close"], 105.0))
+OV11, NOTES11 = E.build_overview(CH, FU, asof="2026-12-11")
+check("ON THE ROLL DAY ITSELF (asof 11 Dec) RL has no buildup (its open-interest change is empty because the contract changed) and the notes say so; a past day can be asked for and gives that day's figures (UP on 11 Dec: price 104/103 - 1, the support still 90, a long-buildup run of 4 days - later days are never counted)",
+      lambda: ov("RL", OV11)["buildup"] == "none" and nan(ov("RL", OV11)["oi_chg_pct"]) and any("no previous-day open interest" in n for n in NOTES11) and close(ov("UP", OV11)["price_chg_pct"], (104 / 103 - 1) * 100, 1e-9) and ov("UP", OV11)["support"] == 90.0 and ov("UP", OV11)["streak"] == 4 and ov("UP", OV11)["buildup"] == "long_buildup" and (OV11["date"] == T("2026-12-11")).all())
+n_ = ov("NOF")
+check("NOF, WITH NO FUTURE STORED: its chain figures are there (support 90, resistance 110, PCR 1.2222, IV 20%) and its buildup, streak, price change and basis are empty - the notes count it - nothing is invented",
+      lambda: n_["support"] == 90.0 and n_["resistance"] == 110.0 and close(n_["atm_iv"], 0.20, 1e-7) and n_["buildup"] == "none" and n_["streak"] == 0 and nan(n_["fut_close"]) and nan(n_["price_chg_pct"]) and nan(n_["basis_pct"]) and n_["basis_trend"] == "unknown" and any("1 symbol(s) have no future stored for 14 Dec 2026" in x for x in NOTES))
+check("THE NOTES also say the IV rank is empty and why ('it needs 20 days of saved chains and there are 6')", lambda: any("The IV rank is empty: it needs 20 days of saved chains and there are 6." in x for x in NOTES))
+def iv_world(n_days, last_iv=None):
+    ds = pd.bdate_range("2026-11-02", periods=n_days)
     rows = []
-    for typ in ("CE", "PE"):
-        px = O.black_price(F, ks, t, sg, typ == "CE", RF)
-        if tick:
-            px = np.round(px / tick) * tick
-        oi = np.array([(oi_fn or default_oi)(typ, k, F) for k in ks], dtype=float)
-        rows.append(pd.DataFrame({"snapshot_date": snap_d, "snapshot_label": label, "stock_code": code, "expiry_date": exp_d, "opt_type": typ, "strike_price": ks,
-                                  "ltp": px, "spot_price": spot, "open_interest": oi,
-                                  "oi_change": np.array([(oichg_fn or (lambda ty, k, f: 10.0))(typ, k, F) for k in ks], dtype=float),
-                                  "total_qty_traded": np.array([(vol_fn or (lambda ty, k, f: 100.0))(typ, k, F) for k in ks], dtype=float),
-                                  "is_stale": np.array([(stale_fn or (lambda ty, k, f: False))(typ, k, F) for k in ks], dtype=bool)}))
-    out = pd.concat(rows, ignore_index=True)
-    if drop is not None:
-        out = out[~out.apply(drop, axis=1)].reset_index(drop=True)
-    return out, F, t
+    for i, d in enumerate(ds):
+        rows += day_chain("IVR", d, 100.0, 90, 110, iv=(last_iv if (last_iv is not None and i == n_days - 1) else 0.10 + 0.01 * i), expiry=T("2027-01-28"))
+    return pd.DataFrame(rows)
+o20, o21 = E.build_overview(iv_world(20), FU.iloc[0:0])[0], E.build_overview(iv_world(21), FU.iloc[0:0])[0]
+E1, E2 = T("2026-12-10"), EXP
+rows_x = []
+for i, d_ in enumerate(DAYS):
+    if i <= 3: rows_x += day_chain("EXR", d_, 100.0, 110, 110, expiry=E1) + day_chain("EXR", d_, 100.0, 100, 110, expiry=E2)
+    else: rows_x += day_chain("EXR", d_, 100.0, 90, 110, expiry=E2)
+ovx = safely(lambda: E.build_overview(pd.DataFrame(rows_x), FU.iloc[0:0])[0], pd.DataFrame(columns=E.OVERVIEW_COLUMNS))
+check("THE FLOOR USES ONE EXPIRY ONLY: a symbol whose nearest expiry rolled from 10 Dec (support 110 on the first four days) to 29 Dec (support 90 on 11 and 14 Dec) has only TWO days of the current expiry, so its floor is 'unknown' - a mixed list [110, 110, 90, 90] would read 'falling' and mislead; its support shift is 0 (90 against 90 the day before, the same expiry)",
+      lambda: len(ovx) == 1 and ovx.iloc[0]["floor"] == "unknown" and ovx.iloc[0]["support"] == 90.0 and ovx.iloc[0]["support_shift"] == 0.0 and ovx.iloc[0]["expiry"] == EXP)
+check("THE IV RANK APPEARS WHEN THE HISTORY REACHES 20 DAYS: with 20 chain days only 19 earlier days exist - empty; with 21 days 20 earlier days exist - a value (today's 0.30 is the highest ever: rank 100, percentile 100, 20 days)",
+      lambda: nan(ov("IVR", o20)["iv_rank"]) and ov("IVR", o20)["iv_days"] == 19 and close(ov("IVR", o21)["iv_rank"], 100.0, 1e-4) and close(ov("IVR", o21)["iv_percentile"], 100.0, 1e-4) and ov("IVR", o21)["iv_days"] == 20)
+omid = E.build_overview(iv_world(21, last_iv=0.205), FU.iloc[0:0])[0]
+check("A MIDDLE RANK, by hand: 20 saved days at 0.10, 0.11, ... 0.29 and today's 0.205: rank (0.205 - 0.10) / 0.19 = 55.26%; percentile 11 of 20 = 55%", lambda: close(ov("IVR", omid)["iv_rank"], 100 * 0.105 / 0.19, 1e-3) and close(ov("IVR", omid)["iv_percentile"], 55.0, 1e-9))
+o_hist = E.build_overview(CH, FU, history_days=2)[0]
+check("HISTORY_DAYS LIMITS THE LOOK-BACK: with only the last 2 days the floor needs 3 values and is unknown, while today's figures are unchanged", lambda: ov("UP", o_hist)["floor"] == "unknown" and ov("UP", o_hist)["support"] == 100.0 and ov("UP", o_hist)["iv_days"] == 1)
+check("NOTHING TO WORK FROM is said plainly, never an error: no chains; an 'asof' day that has no chain; chains with a future but no futures table at all (buildups empty)", lambda: (lambda r_: len(r_[0]) == 0 and "no option chains" in r_[1][0])(E.build_overview(CH.iloc[0:0], FU)) and (lambda r_: len(r_[0]) == 0 and "No option chain is stored for 20 Dec 2026" in r_[1][0])(E.build_overview(CH, FU, asof="2026-12-20"))
+      and (lambda r_: len(r_[0]) == 4 and (r_[0]["buildup"] == "none").all())(E.build_overview(CH, FU.iloc[0:0])))
+check("A SYMBOL WHOSE EXPIRIES HAVE ALL PASSED has no row (nothing to measure), and the others are unaffected", lambda: (lambda r_: list(r_[0]["symbol"]) == ["UP"])(E.build_overview(pd.concat([CH[CH.symbol == "UP"], CH[CH.symbol == "DN"].assign(expiry=T("2026-12-01"))]), FU)))
+hist = safely(lambda: E.symbol_history(CH, FU, "UP"), pd.DataFrame())
+check("A SYMBOL'S HISTORY lists its 6 days in order with the walls, the buildup and the future's close: the support 90, 90, 90, 90, 90, 100; the buildup none, then long_buildup 5 times; the last future close 105; an unknown symbol gives an empty table", lambda: len(hist) == 6 and list(hist["support"]) == [90.0] * 5 + [100.0] and list(hist["buildup"]) == ["none"] + ["long_buildup"] * 5 and hist.iloc[-1]["fut_close"] == 105.0 and len(E.symbol_history(CH, FU, "ZZZ")) == 0)
 
-def default_oi(typ, k, F):
-    peak = 1.06 if typ == "CE" else 0.94
-    return float(round(5000 * math.exp(-((k / F - peak) / 0.03) ** 2) + 50))
+# ================================================================ 7. the swing verdict
+UPROW = dict(buildup="long_buildup", streak=5, floor="rising", ceiling="flat", support=100.0, resistance=110.0, atm_iv=0.20)
+def v(idea, row=UPROW, **kw): return safely(lambda: E.swing_verdict(idea, row, **kw), {"verdict": "(crashed)", "score": None, "factors": []})
+LONG = dict(direction=1, entry=100.0, stop=95.0, t1=108.0, t2=115.0)
+pts = lambda res: {n: p for n, p, _ in res["factors"]}
+r_a = v(LONG)
+check("A LONG IN THE LONG-BUILDUP SYMBOL, by hand: buildup +1; the support strike is rising +1; the resistance wall at 110 is beyond target 1 (108): the path is clear +1; target 1 is 8 away and one standard move over 5 days is 100 x 0.20 x sqrt(5 / 365) = 2.34, so 3.4 times it: a stretch -1; total +2: 'supports' (exactly the threshold)",
+      lambda: pts(r_a) == {"buildup": 1, "floor": 1, "wall": 1, "expected move": -1} and r_a["score"] == 2 and r_a["verdict"] == "supports" and "3.4 times it" in dict((n, tx) for n, _, tx in r_a["factors"])["expected move"] and "one standard move over 5 days is 2" in dict((n, tx) for n, _, tx in r_a["factors"])["expected move"])
+check("TARGET 2 IS MENTIONED when it lies beyond a clear wall (target 1 108 and 2 at 115, the wall at 110: 'Target 2 115 lies beyond that wall'), and not when it does not (target 2 at 109)", lambda: "Target 2 115 lies beyond that wall" in dict((n, t) for n, _, t in r_a["factors"])["wall"] and "Target 2" not in dict((n, t) for n, _, t in v(dict(LONG, t2=109.0))["factors"])["wall"])
+check("THE EXPECTED-MOVE FACTOR AT ITS EDGES: target 1 within one standard move (102: 0.85 times it) +1; exactly at the limit of 2 times the move is 0 and beyond it -1; (the move is 2.3408: targets 102.3408 -> 1.0 times and 104.6816 -> 2.0 times)",
+      lambda: pts(v(dict(LONG, t1=102.0)))["expected move"] == 1 and pts(v(dict(LONG, t1=100 + 2.3408 * 0.999)))["expected move"] == 1 and pts(v(dict(LONG, t1=100 + 2.3408 * 1.001)))["expected move"] == 0 and pts(v(dict(LONG, t1=100 + 2.3408 * 1.999)))["expected move"] == 0 and pts(v(dict(LONG, t1=100 + 2.3408 * 2.001)))["expected move"] == -1)
+check("THE HOLDING PERIOD CHANGES THE MOVE: over 20 days one standard move is 4.68 so target 1 at 108 is 1.7 times it: 0 instead of -1 (and the verdict becomes 'supports' with a total of 3)", lambda: pts(v(LONG, hold_days=20))["expected move"] == 0 and v(LONG, hold_days=20)["score"] == 3)
+check("A WALL BETWEEN THE ENTRY AND TARGET 1 counts against: resistance at 105 between 100 and 108 is -1 and says so with the three prices; a wall AT target 1 (108) is 'beyond' (+1); a wall at or below the entry (98, 100) means price is already past it: 0",
+      lambda: pts(v(LONG, dict(UPROW, resistance=105.0)))["wall"] == -1 and "stands between the entry 100 and target 1 108" in dict((n, t) for n, _, t in v(LONG, dict(UPROW, resistance=105.0))["factors"])["wall"] and pts(v(LONG, dict(UPROW, resistance=108.0)))["wall"] == 1 and pts(v(LONG, dict(UPROW, resistance=98.0)))["wall"] == 0 and pts(v(LONG, dict(UPROW, resistance=100.0)))["wall"] == 0)
+check("A SHORT MIRRORS IT: in the short-buildup symbol (buildup short, ceiling falling, support wall 90, IV 20%) a short from 100 with stop 105 and target 1 at 92 scores buildup +1, ceiling +1, the support wall at 90 beyond target 1 +1, an 8-point target 3.4 moves away -1: total 2, 'supports'; with the support at 95 (between 92 and 100) the wall is -1 and the total 0: 'neutral'",
+      lambda: (lambda row, idea: pts(v(idea, row)) == {"buildup": 1, "ceiling": 1, "wall": 1, "expected move": -1} and v(idea, row)["verdict"] == "supports" and pts(v(idea, dict(row, support=95.0)))["wall"] == -1 and v(idea, dict(row, support=95.0))["verdict"] == "neutral")(dict(buildup="short_buildup", streak=5, floor="flat", ceiling="falling", support=90.0, resistance=110.0, atm_iv=0.20), dict(direction=-1, entry=100.0, stop=105.0, t1=92.0)))
+check("THE OTHER BUILDUPS: short covering and long unwinding are on the side they imply (short covering supports a long, long unwinding a short); the opposite types count against; 'none' is 0",
+      lambda: pts(v(LONG, dict(UPROW, buildup="short_covering")))["buildup"] == 1 and pts(v(LONG, dict(UPROW, buildup="short_buildup")))["buildup"] == -1 and pts(v(LONG, dict(UPROW, buildup="long_unwinding")))["buildup"] == -1 and pts(v(LONG, dict(UPROW, buildup="none")))["buildup"] == 0
+      and pts(v(dict(direction=-1, entry=100.0, stop=105.0, t1=92.0), dict(UPROW, buildup="long_unwinding")))["buildup"] == 1 and pts(v(dict(direction=-1, entry=100.0, stop=105.0, t1=92.0), dict(UPROW, buildup="long_buildup")))["buildup"] == -1)
+check("A RUN OF 3 OR MORE DAYS is said in the words ('A run of 3 or more.') for a supporting buildup and not for a run of 2", lambda: "A run of 3 or more." in dict((n, t) for n, _, t in v(LONG)["factors"])["buildup"] and "A run of 3" not in dict((n, t) for n, _, t in v(LONG, dict(UPROW, streak=2))["factors"])["buildup"])
+check("THE FLOOR (a long) AND THE CEILING (a short): a rising floor +1, falling -1, flat, mixed and unknown 0; for a short a falling ceiling +1 and a rising one -1", lambda: [pts(v(LONG, dict(UPROW, floor=s)))["floor"] for s in ("rising", "falling", "flat", "mixed", "unknown")] == [1, -1, 0, 0, 0]
+      and [pts(v(dict(direction=-1, entry=100.0, stop=105.0, t1=92.0), dict(UPROW, ceiling=s)))["ceiling"] for s in ("falling", "rising", "flat")] == [1, -1, 0])
+check("THE THRESHOLDS: a total of +2 is 'supports', +1 'neutral', 0 'neutral', -1 'neutral', -2 'against' (and -4 'against'); built from rows that give exactly those totals",
+      lambda: [v(LONG, dict(UPROW, floor=f, buildup=b))["score"] for f, b in (("rising", "long_buildup"), ("flat", "long_buildup"), ("flat", "none"), ("flat", "short_buildup"), ("falling", "short_buildup"))] == [2, 1, 0, -1, -2]
+      and [v(LONG, dict(UPROW, floor=f, buildup=b))["verdict"] for f, b in (("rising", "long_buildup"), ("flat", "long_buildup"), ("flat", "none"), ("flat", "short_buildup"), ("falling", "short_buildup"))] == ["supports", "neutral", "neutral", "neutral", "against"]
+      and v(LONG, dict(UPROW, buildup="short_buildup", floor="falling", resistance=104.0))["verdict"] == "against" and v(LONG, dict(UPROW, buildup="short_buildup", floor="falling", resistance=104.0))["score"] == -4)
+r_miss = v(LONG, dict(UPROW, resistance=float("nan"), atm_iv=float("nan")))
+check("MISSING FIGURES SCORE 0 AND SAY WHY: with no resistance wall and no implied volatility both factors are 0 and their texts say what was missing; the verdict still comes from the rest (buildup +1, floor +1: total 2, supports); an empty streak (NaN) does not stop it either",
+      lambda: pts(r_miss) == {"buildup": 1, "floor": 1, "wall": 0, "expected move": 0} and r_miss["verdict"] == "supports" and "No resistance wall is known" in dict((n, tx) for n, _, tx in r_miss["factors"])["wall"] and "No implied volatility is known" in dict((n, tx) for n, _, tx in r_miss["factors"])["expected move"]
+      and v(LONG, dict(UPROW, streak=float("nan")))["verdict"] == "supports" and v(LONG, dict(UPROW, streak=float("nan")))["score"] == 2)
+check("INVALID IDEAS ARE NOT SCORED: a long whose stop is above the entry, a long whose target is below the entry, a short whose stop is below, an equal stop, a missing price (NaN), no direction, direction 0",
+      lambda: all(v(i)["verdict"] == "invalid" for i in (dict(LONG, stop=105.0), dict(LONG, t1=95.0), dict(direction=-1, entry=100.0, stop=95.0, t1=92.0), dict(LONG, stop=100.0), dict(LONG, entry=float("nan")), dict(LONG, direction=None), dict(LONG, direction=0), dict(entry=100.0, stop=95.0, t1=108.0))) and "other side of the entry" in v(dict(LONG, stop=105.0))["factors"][0][2])
+check("NO DATA FOR THE SYMBOL is 'no_data' (None row or an empty row), not a guess; a pandas row works like a dict", lambda: v(LONG, None)["verdict"] == "no_data" and v(LONG, pd.Series(dtype=object))["verdict"] == "no_data" and v(LONG, pd.Series(UPROW))["verdict"] == "supports" and v(LONG, pd.Series(UPROW))["score"] == 2)
+check("THE VERDICT READS A REAL OVERVIEW ROW: a long on UP (entry 104, stop 100, target 1 at 108.5) scores buildup +1, rising floor +1, the wall at 110 beyond the target +1, and the 4.5-point target is 4.5 / (104 x 0.20 x sqrt(5 / 365) = 2.43) = 1.85 standard moves: 0 - total 3, 'supports'",
+      lambda: (lambda r_: pts(r_) == {"buildup": 1, "floor": 1, "wall": 1, "expected move": 0} and r_["score"] == 3 and r_["verdict"] == "supports")(v(dict(direction=1, entry=104.0, stop=100.0, t1=108.5), u)))
 
-def stat(frame, **kw):
-    snap = frame["snapshot_date"].iloc[0]; label = frame["snapshot_label"].iloc[0]; code = frame["stock_code"].iloc[0]; exp = frame["expiry_date"].iloc[0]
-    return O.summarise_chain(frame, snap, label, code, exp, **kw)
-
-ch, F, t = make_chain()
-row = stat(ch)
-check("a flat 25% volatility chain gives an at-the-money volatility of 25% to 1e-7", abs(row["atm_iv"] - 0.25) < 1e-7)
-check("the forward comes from put-call parity and equals the true forward to 1e-9", abs(row["forward"] - F) / F < 1e-9 and row["n_pairs"] >= 2)
-check("without a dividend the forward is spot x exp(r T)", abs(row["forward"] - 1000 * math.exp(RF * 21 / 365)) < 1e-6)
-chd, Fd, td = make_chain(div=12.0)
-rd = stat(chd)
-check("a known dividend of 12 lowers the forward by 12, and parity finds it (to 1e-9) while the volatility is unaffected", abs(rd["forward"] - Fd) / Fd < 1e-9 and abs(Fd - (1000 * math.exp(RF * td) - 12.0)) < 1e-9 and abs(rd["atm_iv"] - 0.25) < 1e-7)
-check("the same chain priced from SPOT would give the wrong volatility (so parity is doing real work)",
-      abs(O.implied_vol(float(chd[(chd.opt_type == 'CE') & (chd.strike_price == chd.strike_price.iloc[np.argmin(np.abs(chd.strike_price.to_numpy() - 1000))])].ltp.iloc[0]), 1000 * math.exp(RF * td), float(chd.strike_price.iloc[np.argmin(np.abs(chd.strike_price.to_numpy() - 1000))]), td, True) - 0.25) > 0.005)
-check("the expected move is forward x volatility x sqrt(T), and as a share of spot", abs(row["expected_move"] - F * 0.25 * math.sqrt(t)) < 1e-4 and abs(row["expected_move_pct"] - row["expected_move"] / 1000) < 1e-12)
-check("the number of usable strikes matches a separate count (out-of-the-money, price at least 0.15, positive)",
-      row["n_iv"] == int((((ch.opt_type == "CE") & (ch.strike_price >= F)) | ((ch.opt_type == "PE") & (ch.strike_price <= F))).__and__(ch.ltp >= O.MIN_PRICE).sum()))
-smile = lambda m: 0.25 - 0.5 * (m - 1.0)
-chs, Fs, ts = make_chain(smile=smile, step=1.0, n_each=120)
-rs = stat(chs)
-check("a smile that slopes down in strike still gives the exact at-the-money volatility", abs(rs["atm_iv"] - 0.25) < 1e-6)
-def solve_strike(target, is_call):
-    lo, hi = (Fs * 0.5, Fs * 1.5)
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        d = O.black_delta(Fs, mid, ts, smile(mid / Fs), is_call, RF)
-        if (d > target) == is_call:        # calls: delta falls as strike rises
-            lo = mid
-        else:
-            hi = mid
-        if not is_call:
-            pass
-    return 0.5 * (lo + hi)
-def solve_put25():
-    lo, hi = Fs * 0.5, Fs
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        if O.black_delta(Fs, mid, ts, smile(mid / Fs), False, RF) < -0.25:     # delta more negative -> strike too high
-            hi = mid
-        else:
-            lo = mid
-    return 0.5 * (lo + hi)
-def solve_call25():
-    lo, hi = Fs, Fs * 1.5
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        if O.black_delta(Fs, mid, ts, smile(mid / Fs), True, RF) > 0.25:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
-exp_skew = smile(solve_put25() / Fs) - smile(solve_call25() / Fs)
-check(f"the 25-delta skew matches the value read off the true smile (expected {exp_skew:.4f}), positive when puts cost more", abs(rs["skew_25"] - exp_skew) < 5e-4 and rs["skew_25"] > 0)
-check("a flat smile has zero skew", abs(row["skew_25"]) < 1e-6)
-chp, _, _ = make_chain(smile=lambda m: 0.25 + 0.5 * (m - 1.0), step=1.0, n_each=120)
-check("a smile that favours calls gives negative skew", stat(chp)["skew_25"] < 0)
-cht, _, _ = make_chain(tick=0.05, step=5.0, n_each=30)
-check("prices rounded to a 5-paise tick still give the at-the-money volatility within 0.4 points", abs(stat(cht)["atm_iv"] - 0.25) < 0.004)
-bad = ch.copy()
-itm = (((bad.opt_type == "CE") & (bad.strike_price < F)) | ((bad.opt_type == "PE") & (bad.strike_price > F))) & ((bad.strike_price / F - 1).abs() > 0.04)
-bad.loc[itm, "ltp"] = bad.loc[itm, "ltp"] * 3.0
-check("garbage prices on the in-the-money side more than 4% from the money change nothing: only out-of-the-money options are used for the curve",
-      abs(stat(bad)["atm_iv"] - 0.25) < 1e-6 and stat(bad)["n_iv"] == row["n_iv"] and abs(stat(bad)["forward"] - F) / F < 1e-9)
-one_bad = ch.copy()
-k_near = one_bad.strike_price.iloc[(one_bad.strike_price - 1000).abs().argsort()[:1]].iloc[0]
-one_bad.loc[(one_bad.opt_type == "CE") & (one_bad.strike_price == k_near), "ltp"] *= 2.5
-check("one corrupted call price near the money is outvoted by the median of the nearest pairs: the forward and the volatility are unchanged",
-      abs(stat(one_bad)["forward"] - F) / F < 1e-9 and abs(stat(one_bad)["atm_iv"] - 0.25) < 1e-6)
-stale_all, _, _ = make_chain(stale_fn=lambda ty, k, f: True)
-rsa = stat(stale_all)
-check("a chain where nothing traded today has no volatility, no usable strikes, a forward from spot, and says so",
-      math.isnan(rsa["atm_iv"]) and rsa["n_iv"] == 0 and rsa["n_pairs"] == 0 and abs(rsa["forward"] - 1000 * math.exp(RF * 21 / 365)) < 1e-6 and "forward from spot" in rsa["note"] and "no usable" in rsa["note"])
-check("but the open-interest figures still come out of a chain where nothing traded", rsa["pcr_oi"] > 0 and not math.isnan(rsa["max_pain"]) and rsa["stale_share"] == 1.0)
-near_stale, _, _ = make_chain(step=5.0, n_each=30, stale_fn=lambda ty, k, f: abs(k / f - 1) < 0.02)
-rns = stat(near_stale)
-check("when the strikes within 2% of the money did not trade, the volatility is interpolated from the next traded strikes on each side and is still exact on a flat smile", abs(rns["atm_iv"] - 0.25) < 1e-6 and rns["n_iv"] < row["n_iv"])
-cutback, _, _ = make_chain(step=5.0, n_each=30, stale_fn=lambda ty, k, f: abs(k / f - 1) < 0.055)
-check("when everything within 5.5% of the money is stale the two nearest strikes are more than 5% away, so no at-the-money volatility is made up", math.isnan(stat(cutback)["atm_iv"]))
-nocalls, _, _ = make_chain(drop=lambda r: r["opt_type"] == "CE")
-rnc = stat(nocalls)
-check("with no call prices the forward falls back to spot and there is no at-the-money volatility (it needs both sides)", rnc["n_pairs"] == 0 and math.isnan(rnc["atm_iv"]) and "forward from spot" in rnc["note"])
-farwing, _, _ = make_chain(step=5.0, n_each=30, drop=lambda r: abs(r["strike_price"] / 1000 - 1) < 0.06)
-check("no strikes within 6% of the money: no at-the-money volatility is made up from the far wings", math.isnan(stat(farwing)["atm_iv"]) and stat(farwing)["n_iv"] > 0)
-exp_day, _, _ = make_chain(expiry="2026-12-08")
-re_ = stat(exp_day)
-check("on the expiry day the row says so, and a 0.5-day floor keeps the maths finite", "expiry day" in re_["note"] and re_["dte"] == 0 and np.isfinite(re_["forward"]))
-cheap, _, _ = make_chain(spot=100.0, step=0.5, n_each=60, smile=lambda m: 0.18)
-rch = stat(cheap)
-tab, fwd, npair, spot = O.chain_iv(cheap, 21)
-check("options priced under 15 paise are not used (their volatility is noise)", (tab["price"] >= O.MIN_PRICE).all() and len(tab) < len(cheap))
-check("...and they cost nothing: the at-the-money volatility of a cheap stock is still exact", abs(rch["atm_iv"] - 0.18) < 1e-6)
-check("duplicate prices for one strike do not break the forward", not math.isnan(stat(pd.concat([ch, ch.iloc[:5]], ignore_index=True))["forward"]))
-nan_row = ch.copy(); nan_row.loc[nan_row.index[10], "ltp"] = NAN; nan_row.loc[nan_row.index[11], "open_interest"] = NAN; nan_row["is_stale"] = nan_row["is_stale"].astype(object); nan_row.loc[nan_row.index[12], "is_stale"] = None
-check("a missing price, open interest or stale flag in one row is tolerated", abs(stat(nan_row)["atm_iv"] - 0.25) < 1e-6)
-
-# ================================================================ 3. open-interest structure against plain loops
-def ref_max_pain(rows):
-    strikes = sorted({k for _, k, oi in rows if oi > 0})
-    best = None
-    for s in strikes:
-        pay = sum(max(s - k, 0) * oi for typ, k, oi in rows if typ == "CE") + sum(max(k - s, 0) * oi for typ, k, oi in rows if typ == "PE")
-        if best is None or pay < best[0] - 1e-9:
-            best = (pay, s)
-    return best[1]
-def mini(rows, spot=100.0):
-    return pd.DataFrame({"snapshot_date": T("2026-12-08"), "snapshot_label": "eod", "stock_code": "X", "expiry_date": T("2026-12-29"),
-                         "opt_type": [r[0] for r in rows], "strike_price": [float(r[1]) for r in rows], "ltp": 1.0, "spot_price": spot,
-                         "open_interest": [float(r[2]) for r in rows], "oi_change": [float(r[3]) if len(r) > 3 else 0.0 for r in rows],
-                         "total_qty_traded": [float(r[4]) if len(r) > 4 else 0.0 for r in rows], "is_stale": False})
-classic = [("CE", 100, 10), ("CE", 110, 20), ("PE", 100, 20), ("PE", 90, 10)]
-check("max pain: the classic worked example (calls 100:10, 110:20; puts 90:10, 100:20) is 100", O.max_pain(mini(classic)) == 100.0)
-check("max pain: ties go to the lower strike", O.max_pain(mini([("CE", 100, 10), ("PE", 110, 10)])) == 100.0)
-check("max pain: nothing outstanding gives NaN", math.isnan(O.max_pain(mini([("CE", 100, 0), ("PE", 90, 0)]))))
-for seed in (1, 2, 3, 4):
-    r = np.random.default_rng(seed)
-    ks = np.arange(80, 125, 5)
-    rows = [(typ, int(k), int(r.integers(0, 500))) for typ in ("CE", "PE") for k in ks]
-    check(f"[seed {seed}] max pain matches the plain-loop reference on random open interest", O.max_pain(mini(rows)) == ref_max_pain(rows))
-wr = mini([("CE", 100, 50, 5), ("CE", 105, 300, 40), ("CE", 110, 300, -10), ("CE", 95, 900, 99), ("PE", 100, 40, 0), ("PE", 95, 200, -20), ("PE", 90, 200, 7), ("PE", 105, 999, 1)], spot=100.0)
-cw, cs, cc, pw, ps, pc = O.walls(wr, 100.0)
-check("call wall: the largest call open interest AT OR ABOVE spot (the bigger 95 strike is ignored); a tie goes to the lower strike (105)", cw == 105.0 and abs(cs - 300 / 1550) < 1e-12 and cc == 40.0)
-check("put wall: the largest put open interest AT OR BELOW spot (the bigger 105 strike is ignored); a tie goes to the lower strike (90)", pw == 90.0 and abs(ps - 200 / 1439) < 1e-12 and pc == 7.0)
-check("no open interest above spot means no call wall", math.isnan(O.walls(mini([("CE", 90, 100), ("PE", 90, 100)]), 100.0)[0]) and O.walls(mini([("CE", 90, 100), ("PE", 90, 100)]), 100.0)[3] == 90.0)
-chn, Fn, tn = make_chain(vol_fn=lambda ty, k, f: 200.0 if ty == "PE" else 100.0)
-rn = stat(chn)
-check("put/call ratio of open interest and of volume equal the plain sums", abs(rn["pcr_oi"] - chn[chn.opt_type == "PE"].open_interest.sum() / chn[chn.opt_type == "CE"].open_interest.sum()) < 1e-12 and abs(rn["pcr_vol"] - 2.0) < 1e-12)
-check("call and put open interest totals are reported", rn["call_oi"] == chn[chn.opt_type == "CE"].open_interest.sum() and rn["put_oi"] == chn[chn.opt_type == "PE"].open_interest.sum())
-rows_ref = [(r.opt_type, r.strike_price, r.open_interest) for r in chn.itertuples()]
-check("the full chain's max pain matches the plain-loop reference", rn["max_pain"] == ref_max_pain(rows_ref))
-spot_ = 1000.0
-ce_ = chn[(chn.opt_type == "CE") & (chn.strike_price >= spot_)]; pe_ = chn[(chn.opt_type == "PE") & (chn.strike_price <= spot_)]
-check("the call wall sits at the peak of the call open interest (about 6% above) and the put wall at the put peak (about 6% below)",
-      abs(rn["call_wall"] - ce_.sort_values(["open_interest", "strike_price"], ascending=[False, True]).strike_price.iloc[0]) < 1e-9
-      and abs(rn["put_wall"] - pe_.sort_values(["open_interest", "strike_price"], ascending=[False, True]).strike_price.iloc[0]) < 1e-9 and 1.03 < rn["call_wall"] / 1000 < 1.09 and 0.91 < rn["put_wall"] / 1000 < 0.97)
-check("a chain with no open interest gives blank walls, ratio and max pain without an error", all(math.isnan(v) for v in (lambda r: (r["pcr_oi"], r["call_wall"], r["put_wall"], r["max_pain"]))(stat(make_chain(oi_fn=lambda ty, k, f: 0.0)[0]))))
-check("volume of zero on both sides gives a blank volume ratio", math.isnan(stat(make_chain(vol_fn=lambda ty, k, f: 0.0)[0])["pcr_vol"]))
-
-# ================================================================ 4. many chains, day-to-day changes, history, front and back
-check("the snapshot table must have the documented columns", True)
-try:
-    O.summarise_snapshots(ch.drop(columns=["ltp"])); check("a missing column is refused", False)
-except O.OptionsError as e:
-    check("a missing column is refused, naming it", "ltp" in str(e))
-multi = pd.concat([make_chain(code="AAA", expiry=e, spot=500.0, smile=lambda m, v=v: v)[0] for e, v in (("2026-12-09", 0.40), ("2026-12-15", 0.30), ("2026-12-29", 0.25), ("2027-01-26", 0.27))] +
-                  [make_chain(code="BBB", expiry="2026-12-29", spot=2000.0)[0], make_chain(code="BBB", expiry="2026-12-29", spot=2000.0, label="intraday_1100")[0]], ignore_index=True)
-sm = O.summarise_snapshots(multi)
-check("one summary row per stock, expiry and label (6 chains)", len(sm) == 6 and list(sm.columns) == O.SUMMARY_COLUMNS)
-a = sm[sm.stock_code == "AAA"].sort_values("expiry_date")
-check("each chain gets its own volatility (40, 30, 25 and 27 percent) and its own days to expiry (1, 7, 21, 49)", np.allclose(a.atm_iv, [0.40, 0.30, 0.25, 0.27], atol=1e-6) and list(a.dte) == [1, 7, 21, 49])
-check("duplicate rows are dropped before anything is added up", np.isclose(O.summarise_snapshots(pd.concat([ch, ch], ignore_index=True))["put_oi"].iloc[0], ch[ch.opt_type == "PE"].open_interest.sum()))
-fb = E.front_back(sm)
-fa = fb[fb.stock_code == "AAA"].iloc[0]
-check("front expiry = the first with at least 3 days to run (the 1-day expiry is skipped), back = the next one", fa.opt_expiry == T("2026-12-15") and fa.opt_dte == 7 and abs(fa.opt_atm_iv - 0.30) < 1e-6 and abs(fa.opt_back_iv - 0.25) < 1e-6)
-check("term slope = back - front volatility (-0.05 here: later expiries cost less)", abs(fa.opt_term_slope + 0.05) < 1e-6)
-check("the wall and max-pain distances are relative to spot", abs(fa.opt_call_wall_dist - (fa.opt_call_wall / 500 - 1)) < 1e-12 and abs(fa.opt_put_wall_dist - (fa.opt_put_wall / 500 - 1)) < 1e-12 and abs(fa.opt_max_pain_dist - (fa.opt_max_pain / 500 - 1)) < 1e-12)
-check("a different label is kept apart: asking for 'eod' ignores the intraday chain, asking for the intraday label finds it", len(fb) == 2 and len(E.front_back(sm, "intraday_1100")) == 1)
-check("with every expiry under 3 days away there is no front row", E.front_back(sm[sm.dte < 3]).empty and E.front_back(sm.iloc[:0]).empty and E.front_back(None).empty)
-
-# --- history of snapshots: changes and IV rank
-def day_chain(day, put_wall_shift=0.0, iv=0.25, code="STK", expiry="2027-03-30", spot=1000.0):
-    c, _, _ = make_chain(code=code, snap=day, expiry=expiry, spot=spot, smile=lambda m: iv,
-                         oi_fn=lambda ty, k, f: float(round(5000 * math.exp(-((k / f - (1.06 if ty == "CE" else 0.94 + put_wall_shift)) / 0.03) ** 2) + 50)))
-    return c
-days = ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
-hist = pd.concat([day_chain(d, ps, iv) for d, ps, iv in zip(days, (0.0, 0.01, 0.02, 0.03), (0.25, 0.26, 0.24, 0.30))], ignore_index=True)
-hs = O.add_changes(O.summarise_snapshots(hist))
-h = hs.sort_values("snapshot_date").reset_index(drop=True)
-check("first snapshot has no change; later ones have chg_ok True", (not h.chg_ok.iloc[0]) and h.chg_ok.iloc[1:].all() and h.prev_snapshot.isna().iloc[0] and h.prev_snapshot.iloc[1] == T("2026-12-08"))
-check("d_atm_iv is today's volatility minus yesterday's (+1, -2, +6 points)", np.allclose(h.d_atm_iv.iloc[1:], [0.01, -0.02, 0.06], atol=1e-6) and math.isnan(h.d_atm_iv.iloc[0]))
-check("the put wall moves up one step of 1% of spot a day (the 'rising floor'): shift is positive every day", (h.put_wall_shift.iloc[1:] > 0).all() and math.isnan(h.put_wall_shift.iloc[0]))
-check("the put wall shift equals this wall over yesterday's wall minus 1", np.allclose(h.put_wall_shift.iloc[1:], h.put_wall.iloc[1:].to_numpy() / h.put_wall.iloc[:-1].to_numpy() - 1, atol=1e-12))
-check("d_pcr_oi is the change of the put/call ratio", np.allclose(h.d_pcr_oi.iloc[1:], np.diff(h.pcr_oi), atol=1e-12))
-ev = pd.DataFrame({"nse_symbol": ["STK"], "ex_date": [T("2026-12-10")], "kind": ["factor"], "breeze_code": ["STK"], "factor": [2.0]})
-hv = O.add_changes(O.summarise_snapshots(hist), ev).sort_values("snapshot_date").reset_index(drop=True)
-check("a bonus on 10 Dec blocks the change from 9 to 10 Dec (units differ) and no other", list(hv.chg_ok) == [False, True, False, True] and hv.d_atm_iv.iloc[2:3].isna().all() and hv.put_wall_shift.iloc[2:3].isna().all())
-check("a demerger and a capital reduction block too, a dividend-like other kind does not", all(list(O.add_changes(O.summarise_snapshots(hist), ev.assign(kind=k)).sort_values("snapshot_date").chg_ok) == exp for k, exp in (("demerger", [False, True, False, True]), ("capital_reduction", [False, True, False, True]), ("buyback", [False, True, True, True]))))
-check("an event for another stock blocks nothing", list(O.add_changes(O.summarise_snapshots(hist), ev.assign(breeze_code="OTHER")).sort_values("snapshot_date").chg_ok) == [False, True, True, True])
-gap = pd.concat([day_chain("2026-12-01"), day_chain("2026-12-09")], ignore_index=True)
-check("a gap of 8 days between snapshots blocks the change (a missed collection)", not O.add_changes(O.summarise_snapshots(gap)).chg_ok.any())
-over = pd.concat([day_chain("2026-12-04"), day_chain("2026-12-08")], ignore_index=True)
-check("a weekend and a holiday (4 days) do not", O.add_changes(O.summarise_snapshots(over)).chg_ok.sum() == 1)
-mix = pd.concat([day_chain("2026-12-08"), make_chain(code="STK", snap="2026-12-09", expiry="2027-03-30", label="intraday_1100", spot=1000.0)[0]], ignore_index=True)
-check("snapshots with different labels are never compared with each other", not O.add_changes(O.summarise_snapshots(mix)).chg_ok.any())
-check("changes of different expiries are kept apart", O.add_changes(O.summarise_snapshots(pd.concat([day_chain("2026-12-08", expiry="2027-03-30"), day_chain("2026-12-09", expiry="2027-02-23")], ignore_index=True))).chg_ok.sum() == 0)
-check("empty input gives an empty frame with every column", len(O.add_changes(O.summarise_snapshots(ch.iloc[:0]))) == 0 and set(O.CHANGE_COLUMNS) <= set(O.add_changes(O.summarise_snapshots(ch.iloc[:0])).columns))
-
-levels = [0.20, 0.22, 0.18, 0.25, 0.21] * 6                                   # 30 daily snapshots with known levels
-bdays = pd.bdate_range("2026-12-08", periods=30)
-big = pd.concat([day_chain(d.strftime("%Y-%m-%d"), 0.0, lv, expiry="2027-06-29") for d, lv in zip(bdays, levels)], ignore_index=True)
-ih = O.add_iv_history(O.summarise_snapshots(big)).sort_values("snapshot_date").reset_index(drop=True)
-check("IV rank and percentile are blank for the first 19 days and given from the 20th", ih.iv_rank.iloc[:19].isna().all() and ih.iv_rank.iloc[19:].notna().all() and ih.iv_percentile.iloc[:19].isna().all())
-win = np.array(levels[:20])
-check("on day 20 the rank is (today - low) / (high - low) and the percentile is the share of days at or below today", abs(ih.iv_rank.iloc[19] - (levels[19] - win.min()) / (win.max() - win.min())) < 1e-6 and abs(ih.iv_percentile.iloc[19] - (win <= levels[19]).mean()) < 1e-12)
-w29 = np.array(levels)
-check("on day 30 the window is all 30 days", abs(ih.iv_rank.iloc[29] - (levels[29] - w29.min()) / (w29.max() - w29.min())) < 1e-6 and abs(ih.iv_percentile.iloc[29] - (w29 <= levels[29]).mean()) < 1e-12)
-check("only that stock's own history is used: a second stock with a different level does not move the first's rank", np.allclose(
-      O.add_iv_history(O.summarise_snapshots(pd.concat([big, pd.concat([day_chain(d.strftime("%Y-%m-%d"), 0.0, 0.5, code="ZZZ", expiry="2027-06-29") for d in bdays], ignore_index=True)], ignore_index=True)))
-      .query("stock_code == 'STK'").sort_values("snapshot_date").iv_rank.to_numpy(float), ih.iv_rank.to_numpy(float), equal_nan=True))
-check("with fewer days than the minimum nothing is given", O.add_iv_history(O.summarise_snapshots(big.iloc[:0])).empty and O.add_iv_history(O.summarise_snapshots(hist)).iv_rank.isna().all())
-check("a custom minimum can be set", O.add_iv_history(O.summarise_snapshots(hist), min_days=3).iv_rank.notna().sum() == 2)
-
-# ================================================================ 5. futures: buildup, streaks, basis, rollover
-CONT_COLS = ["stock_code", "trade_date", "near_ok", "near_expiry", "dte", "is_expiry_day", "roll", "near_close", "near_volume", "near_oi", "next_close", "next_oi",
-             "oi_total", "near_ret", "near_oi_chg", "total_oi_chg", "break_flag", "basis_pct", "basis_ann", "basis_suspect"]
-def make_cont(rets, oi_pcts, code="AAA", start="2026-11-02", expiry="2026-12-29", base=100.0, oi0=1_000_000.0, next_share=0.3, vols=None,
-              rolls=(), breaks=(), basis=None, near_ok=None):
-    n = len(rets)
-    dates = pd.bdate_range(start, periods=n)
-    close, oi = np.empty(n), np.empty(n)
-    c, o = base, oi0
-    for i in range(n):
-        c = c * (1 + (rets[i] if np.isfinite(rets[i]) else 0.0)); o = o * (1 + oi_pcts[i]); close[i], oi[i] = c, o
-    dte = np.array([(T(expiry) - d).days for d in dates], dtype=float)
-    nxt = oi * next_share
-    near_chg = np.r_[np.nan, np.diff(oi)]
-    tot = oi + nxt
-    tot_chg = np.r_[np.nan, np.diff(tot)]
-    b = np.zeros(n) if basis is None else np.asarray(basis, float)
-    return pd.DataFrame({"stock_code": code, "trade_date": dates, "near_ok": np.ones(n, bool) if near_ok is None else near_ok, "near_expiry": T(expiry), "dte": dte,
-                         "is_expiry_day": dte == 0, "roll": [i in rolls for i in range(n)], "near_close": close, "near_volume": np.full(n, 1000.0) if vols is None else vols,
-                         "near_oi": oi, "next_close": close * 1.004, "next_oi": nxt, "oi_total": tot,
-                         "near_ret": np.array([r if i not in breaks else np.nan for i, r in enumerate(rets)], float), "near_oi_chg": near_chg, "total_oi_chg": tot_chg,
-                         "break_flag": [i in breaks for i in range(n)], "basis_pct": b, "basis_ann": np.where(dte >= 3, b * 365 / np.maximum(dte, 1), np.nan), "basis_suspect": False})
-check("buildup truth table: price up + OI up = long buildup, down + up = short buildup, up + down = short covering, down + down = long unwinding",
-      [E.classify_buildup(*a) for a in ((0.01, 0.02), (-0.01, 0.02), (0.01, -0.02), (-0.01, -0.02))] == ["long_buildup", "short_buildup", "short_covering", "long_unwinding"])
-check("thresholds: a price move of exactly 0.1% and an OI change of exactly 0.5% still count; just under is 'none'",
-      E.classify_buildup(0.001, 0.005) == "long_buildup" and E.classify_buildup(0.00099, 0.02) == "none" and E.classify_buildup(0.01, 0.00499) == "none" and E.classify_buildup(-0.001, -0.005) == "long_unwinding")
-check("a missing or infinite value is 'none'", all(E.classify_buildup(*a) == "none" for a in ((None, 0.02), (0.01, None), (NAN, 0.02), (0.01, NAN), (math.inf, 0.02))))
-check("custom thresholds", E.classify_buildup(0.003, 0.02, min_price=0.005) == "none" and E.classify_buildup(0.003, 0.02, min_price=0.001) == "long_buildup")
-cyc = [(0.01, 0.02), (-0.01, 0.02), (0.01, -0.02), (-0.01, -0.02), (0.0, 0.0)]
-cont = make_cont([cyc[i % 5][0] for i in range(30)], [cyc[i % 5][1] for i in range(30)])
-fe = E.build_fno_features(cont)
-ref_types = [E.classify_buildup(cyc[i % 5][0], cyc[i % 5][1]) for i in range(30)]
-check("every day's type equals the truth table on days where the near contract's own change is used (more than 5 days from expiry)",
-      all(fe.buildup.iloc[i] == ref_types[i] for i in range(1, 30) if cont.dte.iloc[i] > 5))
-check("columns are exactly the documented ones, in order, and rows keep one per stock and day", list(fe.columns) == E.OUT_COLUMNS and len(fe) == 30)
-check("the open-interest change used is the near contract's own (oi_basis 'near') before the last 5 days, 'total' within them", (fe.oi_basis[cont.dte > 5].iloc[1:] == "near").all() and (fe.oi_basis[(cont.dte <= 5) & (cont.dte > 0)] == "total").all())
-check("the percent open-interest change is change / yesterday's level (+2 percent, then -2 percent here)", abs(fe.oi_chg_pct.iloc[1] - 0.02) < 1e-12 and abs(fe.oi_chg_pct.iloc[2] - (-0.02)) < 1e-12)
-nr = make_cont([0.01] * 12, [0.02] * 12, start="2026-12-14")        # 14 Dec to 29 Dec: expiry day is the last row
-roll_out = 8                                                        # from row 8 (24 Dec, 5 days left) the near contract loses 20% a day as positions roll to the next month
-tail = nr.copy()
-kk = np.arange(len(tail)) - roll_out + 1
-tail["near_oi"] = nr["near_oi"].to_numpy() * np.where(kk > 0, 0.8 ** np.maximum(kk, 0), 1.0)
-tail["near_oi_chg"] = np.r_[np.nan, np.diff(tail["near_oi"])]
-tail["oi_total"] = nr["oi_total"].to_numpy()
-tail["next_oi"] = tail["oi_total"] - tail["near_oi"]
-tail["total_oi_chg"] = np.r_[np.nan, np.diff(tail["oi_total"])]
-ft = E.build_fno_features(tail)
-late = ft[(tail.dte <= 5) & (tail.dte > 0)]
-check("roll-out: the near contract's open interest falls 20% a day in the last days but the total keeps rising 2%, so the type stays long_buildup, not unwinding",
-      (late.buildup == "long_buildup").all() and late.oi_basis.eq("total").all() and len(late) == 3)
-check("...whereas the near contract alone would have said 'short_covering' on those days (price up, open interest down), so the total is doing real work",
-      all(E.classify_buildup(0.01, tail.near_oi_chg.iloc[i] / tail.near_oi.iloc[i - 1]) == "short_covering" for i in (8, 9, 10)))
-check("on the expiry day itself there is no buildup, no oi_basis and the streak is zero", ft[tail.dte == 0].buildup.eq("none").all() and ft[tail.dte == 0].oi_basis.eq("none").all() and ft[tail.dte == 0].streak.eq(0).all() and (tail.dte == 0).sum() == 1)
-exp_c = make_cont([0.01] * 20, [0.02] * 20, start="2026-12-02", expiry="2026-12-29")
-fx = E.build_fno_features(exp_c)
-check("the expiry day (29 Dec) is marked and has no buildup", fx[exp_c.trade_date == T("2026-12-29")].buildup.iloc[0] == "none" and fx[exp_c.trade_date == T("2026-12-29")].is_expiry_day.iloc[0])
-rc = make_cont([0.01] * 12, [0.02] * 12, start="2026-12-14", rolls=(5,))
-rc.loc[5, "near_oi_chg"] = -400000.0                               # the near contract's own change looks like heavy unwinding on the roll day
-fr = E.build_fno_features(rc)
-check("on a roll day the total open-interest change is used even more than 5 days from expiry", fr.oi_basis.iloc[5] == "total" and fr.buildup.iloc[5] == "long_buildup" and fr.roll.iloc[5])
-bk = make_cont([0.01] * 20, [0.02] * 20, breaks=(10,))
-fb2 = E.build_fno_features(bk)
-check("a demerger day (the return is blanked by Step 14) has no buildup, and the day after is normal", fb2.buildup.iloc[10] == "none" and fb2.break_flag.iloc[10] and fb2.buildup.iloc[11] == "long_buildup")
-def ref_streak(types, dates, gap=7):
-    out, run, prev = [], 0, None
-    for i, t_ in enumerate(types):
-        if t_ not in E.STREAK_TYPES:
-            run, prev = 0, None
-        elif t_ == prev and (i == 0 or (dates[i] - dates[i - 1]).days <= gap):
-            run += 1
-        else:
-            run, prev = 1, t_
-        out.append(run)
-    return np.array(out)
-for seed in (1, 2, 3):
-    r = np.random.default_rng(seed)
-    types = list(r.choice(list(E.TYPES), 300, p=[0.3, 0.2, 0.2, 0.2, 0.1]))
-    dates = pd.bdate_range("2026-01-01", periods=300)
-    dates = dates.delete(list(range(100, 112)))[:288].append(dates[[288 + 0]]) if False else pd.DatetimeIndex(sorted(set(pd.bdate_range("2026-01-01", periods=320)) - set(pd.bdate_range("2026-05-11", periods=12))))[:300]
-    check(f"[seed {seed}] streak lengths match the plain-loop reference, including a 12-day hole in the dates", np.array_equal(E.streak_lengths(types, dates), ref_streak(types, dates)))
-check("a hole of more than 7 calendar days ends a streak even when the type continues", list(E.streak_lengths(["long_buildup"] * 3, ["2026-01-01", "2026-01-02", "2026-01-12"])) == [1, 2, 1])
-check("an empty list of days is fine", len(E.streak_lengths([], [])) == 0)
-st = make_cont([0.02, 0.01, 0.03, -0.02, -0.01, 0.01, 0.01], [0.02, 0.02, 0.02, 0.02, 0.02, -0.02, -0.02], start="2026-11-02")
-fs = E.build_fno_features(st)
-check("streak counts: long_buildup 1, 2; short_buildup 1, 2; short_covering 1, 2 (the first day has no open-interest change, so no type)", list(fs.streak) == [0, 1, 2, 1, 2, 1, 2] and list(fs.buildup) == ["none", "long_buildup", "long_buildup", "short_buildup", "short_buildup", "short_covering", "short_covering"])
-check("streak_pct is the compounded own returns over the streak: 1.01 x 1.03 - 1, then -2%, then 0.98 x 0.99 - 1, then +1%, then 1.01 x 1.01 - 1",
-      np.allclose(fs.streak_pct.iloc[1:], [0.01, 1.01 * 1.03 - 1, -0.02, 0.98 * 0.99 - 1, 0.01, 1.01 * 1.01 - 1], atol=1e-12) and math.isnan(fs.streak_pct.iloc[0]))
-check("streak_pct is blank on days without a buildup", E.build_fno_features(make_cont([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])).streak_pct.isna().all())
-rs3 = make_cont([0.01] * 10, [0.02] * 10, rolls=(5,))
-fr3 = E.build_fno_features(rs3)
-check("a roll inside a streak does not break it and adds no jump (the streak price change is the product of the own returns)", fr3.streak.iloc[-1] == 9 and abs(fr3.streak_pct.iloc[-1] - (1.01 ** 9 - 1)) < 1e-12)
-lv = make_cont([0.01] * 30, [0.02] * 30, start="2026-11-02")
-fl = E.build_fno_features(lv)
-check("the open-interest level is near + next, and the 5- and 20-day changes use it", abs(fl.oi.iloc[10] - lv.oi_total.iloc[10]) < 1e-6 and abs(fl.oi_chg_5.iloc[10] - (lv.oi_total.iloc[10] / lv.oi_total.iloc[5] - 1)) < 1e-12 and abs(fl.oi_chg_20.iloc[25] - (lv.oi_total.iloc[25] / lv.oi_total.iloc[5] - 1)) < 1e-12)
-check("the 5-day change is blank for the first 5 rows, the 20-day for the first 20, and the 20-day percentile for the first 19", fl.oi_chg_5.iloc[:5].isna().all() and fl.oi_chg_20.iloc[:20].isna().all() and fl.oi_pct_20.iloc[:19].isna().all() and fl.oi_pct_20.iloc[19:].notna().all())
-check("a rising open interest sits at the top of its 20-day range (percentile 1.0)", (fl.oi_pct_20.iloc[19:] == 1.0).all())
-noterm = make_cont([0.01] * 6, [0.02] * 6, start="2026-11-02")
-noterm["next_oi"], noterm["oi_total"], noterm["total_oi_chg"] = np.nan, np.nan, np.nan
-fnt = E.build_fno_features(noterm)
-check("without a next contract the near contract's open interest is the level and its own change is used", fnt.oi.notna().all() and (fnt.oi_basis.iloc[1:] == "near").all() and fnt.rollover_pct.isna().all())
-vramp = np.linspace(1000.0, 2000.0, 30) ** 1.5 / 1000.0 ** 0.5
-fvv = E.build_fno_features(make_cont([0.01] * 30, [0.02] * 30, vols=vramp))
-ref_rel = np.array([vramp[i] / np.median(vramp[max(0, i - 20):i]) if i >= 15 else np.nan for i in range(30)])        # a median needs at least 15 earlier sessions, uses up to 20
-check("futures relative volume is today's volume over the median of the PREVIOUS 20 sessions (compared with a plain loop on a rising volume)", close_to(fvv.rel_volume_fut.to_numpy(), ref_rel, 1e-12))
-vv = make_cont([0.01] * 30, [0.02] * 30, vols=np.r_[np.full(29, 1000.0), 5000.0])
-check("a 5x day over a flat 1000 shares reads 5.0, and the first 15 sessions are blank (at least 15 earlier sessions are needed)", abs(E.build_fno_features(vv).rel_volume_fut.iloc[29] - 5.0) < 1e-12 and E.build_fno_features(vv).rel_volume_fut.iloc[:15].isna().all())
-bs = np.linspace(0.005, 0.02, 40) + 0.0005 * np.sin(np.arange(40))
-cb = make_cont([0.001] * 40, [0.001] * 40, start="2026-09-30", expiry="2027-01-26", basis=bs)
-fbs = E.build_fno_features(cb)
-ann = cb.basis_ann.to_numpy(float)
-prior = pd.Series(ann).shift(1)
-mu, sd = prior.rolling(60, min_periods=20).mean().to_numpy(), prior.rolling(60, min_periods=20).std(ddof=1).to_numpy()
-check("basis z-score is today's annualised basis against the PREVIOUS sessions (today excluded), from 20 sessions on", close_to(fbs.basis_z.to_numpy(), np.where(sd > 0, (ann - mu) / sd, np.nan)) and fbs.basis_z.iloc[:20].isna().all() and fbs.basis_z.iloc[21:].notna().all())
-check("basis_chg_5 is the 5-session change of the annualised basis", close_to(fbs.basis_chg_5.to_numpy(), ann - np.r_[[np.nan] * 5, ann[:-5]]))
-check("rollover share and roll cost: next open interest / (near + next), and next close / near close - 1", abs(fl.rollover_pct.iloc[5] - 0.3 / 1.3) < 1e-12 and abs(fl.roll_cost_pct.iloc[5] - 0.004) < 1e-12)
-mid = make_cont([0.01] * 8, [0.02] * 8, near_ok=np.array([False, False, True, True, True, True, True, True]))
-fm = E.build_fno_features(mid)
-check("rows without a valid near contract are kept but blank: no close, no change, no type, no basis", (~fm.near_ok.iloc[:2]).all() and fm.close.iloc[:2].isna().all() and (fm.buildup.iloc[:2] == "none").all() and fm.oi.iloc[:2].isna().all() and fm.basis_pct.iloc[:2].isna().all())
-try:
-    E.build_fno_features(make_cont([0.01] * 3, [0.01] * 3).drop(columns=["near_oi"])); check("a series without the needed columns is refused", False)
-except E.FnoEngineError as e:
-    check("a series without the needed columns is refused, naming them", "near_oi" in str(e) and "fno_adjust.build_features" in str(e))
-check("empty input gives an empty frame with the columns, even when the empty frame has no columns at all (a stock with no futures)",
-      list(E.build_fno_features(make_cont([0.01] * 3, [0.01] * 3).iloc[:0]).columns) == E.OUT_COLUMNS and list(E.build_fno_features(pd.DataFrame()).columns) == E.OUT_COLUMNS and E.build_fno_features(None).empty)
-
-# --- many stocks
-many = pd.concat([make_cont([cyc[(i + k) % 5][0] for i in range(40)], [cyc[(i + k) % 5][1] for i in range(40)], code=f"S{k:02d}") for k in range(30)], ignore_index=True)
-fman = E.build_fno_features(many)
-mb = E.market_breadth(fman)
-check("market breadth: counts per type and the shares of bullish (long buildup + short covering) and bearish types", int(mb.n.iloc[10]) == int(((fman.trade_date == mb.trade_date.iloc[10]) & fman.near_ok & ~fman.is_expiry_day).sum())
-      and abs(mb.bullish_share.iloc[10] - (mb.long_buildup.iloc[10] + mb.short_covering.iloc[10]) / mb.n.iloc[10]) < 1e-12)
-check("breadth is blank when fewer than 20 stocks have a reading that day", E.market_breadth(fman[fman.stock_code < "S10"]).bullish_share.isna().all() and E.market_breadth(fman.iloc[:0]).empty)
-snap = E.latest_snapshot(fman)
-check("latest_snapshot gives one row per stock, the newest day", len(snap) == 30 and (snap.trade_date == many.trade_date.max()).all() and E.latest_snapshot(fman.iloc[:0]).empty)
-
-# ================================================================ 6. no look-ahead
-r = np.random.default_rng(5)
-rets, ois = list(r.normal(0, 0.012, 160)), list(r.normal(0.002, 0.02, 160))
-base_cont = pd.concat([make_cont(rets, ois, code=f"L{k}", start="2026-05-04", expiry="2026-12-29", basis=0.01 + 0.004 * np.sin(np.arange(160) / 7 + k)) for k in range(4)], ignore_index=True)
-full_f = E.build_fno_features(base_cont)
-def same_rows(a, b, cols):
-    m = a.merge(b, on=["stock_code", "trade_date"], suffixes=("_a", "_b"))
-    bad = []
-    for c in cols:
-        x, y = m[c + "_a"], m[c + "_b"]
-        ok = close_to(x.to_numpy(float), y.to_numpy(float), 1e-12) if pd.api.types.is_numeric_dtype(x) else x.equals(y)
-        if not ok:
-            bad.append(c)
-    return len(m), bad
-fcols = [c for c in E.OUT_COLUMNS if c not in ("stock_code", "trade_date")]
-dts = np.sort(base_cont.trade_date.unique())
-for cut in (60, 100, 140):
-    part = E.build_fno_features(base_cont[base_cont.trade_date <= dts[cut]])
-    nrows, bad = same_rows(part, full_f, fcols)
-    check(f"LOOK-AHEAD: cutting the futures data after row {cut} leaves all {len(fcols)} columns on the earlier {nrows} rows identical", nrows == 4 * (cut + 1) and not bad)
-shock = base_cont.copy()
-late = shock.trade_date > dts[100]
-for c in ("near_close", "near_oi", "oi_total", "next_oi", "near_volume", "total_oi_chg", "near_oi_chg", "near_ret", "basis_pct", "basis_ann"):
-    shock.loc[late, c] = shock.loc[late, c] * r.uniform(0.2, 5.0, int(late.sum()))
-nrows, bad = same_rows(E.build_fno_features(shock)[lambda x: x.trade_date <= dts[100]], full_f[full_f.trade_date <= dts[100]], fcols)
-check(f"LOOK-AHEAD: replacing everything after row 100 with garbage leaves the earlier {nrows} rows identical", nrows == 404 and not bad)
-levels_rand = list(0.18 + 0.12 * np.random.default_rng(21).random(30))            # not periodic: a rank that peeked at later days would change
-cut_snap = pd.concat([day_chain(d.strftime("%Y-%m-%d"), 0.0, lv, expiry="2027-06-29") for d, lv in zip(bdays, levels_rand)], ignore_index=True)
-full_o = O.add_iv_history(O.add_changes(O.summarise_snapshots(cut_snap)))
-part_o = O.add_iv_history(O.add_changes(O.summarise_snapshots(cut_snap[cut_snap.snapshot_date <= bdays[24]])))
-mo = part_o.merge(full_o, on=["snapshot_date", "stock_code", "expiry_date", "snapshot_label"], suffixes=("_a", "_b"))
-check("LOOK-AHEAD: cutting the option snapshots after day 25 leaves the changes, rank and percentile on the earlier days identical",
-      len(mo) == 25 and all(close_to(mo[c + "_a"].to_numpy(float), mo[c + "_b"].to_numpy(float), 1e-12) for c in ("d_atm_iv", "d_pcr_oi", "put_wall_shift", "iv_rank", "iv_percentile", "atm_iv", "pcr_oi")))
-
-# ================================================================ 7. robustness
-shuf = base_cont.sample(frac=1.0, random_state=4).reset_index(drop=True)
-check("shuffled futures input gives identical output", E.build_fno_features(shuf).equals(full_f))
-keep = base_cont.copy(); E.build_fno_features(base_cont)
-check("the futures input frame is never changed", base_cont.equals(keep))
-for unit in ("s", "ms", "us", "ns"):
-    u = base_cont.copy(); u["trade_date"] = u["trade_date"].astype(f"datetime64[{unit}]")
-    check(f"datetime64[{unit}] dates give identical futures output", E.build_fno_features(u).equals(full_f))
-sh = multi.sample(frac=1.0, random_state=2).reset_index(drop=True)
-check("shuffled option rows give identical summaries", O.summarise_snapshots(sh).equals(sm))
-for unit in ("s", "us"):
-    u = multi.copy(); u["snapshot_date"] = u["snapshot_date"].astype(f"datetime64[{unit}]"); u["expiry_date"] = u["expiry_date"].astype(f"datetime64[{unit}]")
-    check(f"datetime64[{unit}] dates give identical option summaries", O.summarise_snapshots(u).equals(sm))
-txt = multi.copy(); txt["snapshot_date"] = txt["snapshot_date"].dt.strftime("%Y-%m-%d"); txt["expiry_date"] = txt["expiry_date"].dt.strftime("%Y-%m-%d")
-check("dates given as text work the same", O.summarise_snapshots(txt).equals(sm))
-pyd = multi.copy(); pyd["snapshot_date"] = pyd["snapshot_date"].dt.date; pyd["expiry_date"] = pyd["expiry_date"].dt.date
-check("dates given as plain date objects (what DuckDB returns) work the same", O.summarise_snapshots(pyd).equals(sm))
-ints = multi.copy(); ints["is_stale"] = ints["is_stale"].astype(int)
-check("stale flags given as 0 and 1 (what an older driver returns) work the same", O.summarise_snapshots(ints).equals(sm))
-lower = multi.copy(); lower["opt_type"] = lower["opt_type"].str.lower()
-check("option types in lower case work the same", O.summarise_snapshots(lower).equals(sm))
-
-# ================================================================ 8. the trend-label fix, on the 32 real rows from your 20 Nov file
-UP = """NIFTY 25800.60 24630.78 23995.85 24052.95 43.00
-BANKBARODA 287.00 262.07 250.55 255.30 41.51
-TATACONSUM 1155.90 1079.52 1046.01 1073.68 38.19
-MARUTI 14011.00 12614.07 12404.47 13146.42 37.93
-HDFCBANK 846.00 779.71 750.69 784.71 36.69
-ICICIGI 1736.00 1657.68 1630.13 1703.97 35.95
-M&M 3545.00 3241.06 3132.85 3179.99 35.82
-MAXHEALTH 1081.00 959.78 950.83 1008.19 34.09
-IOC 150.50 142.22 138.47 142.03 33.80
-DELHIVERY 458.90 432.01 427.44 437.09 31.94
-RELIANCE 1377.50 1311.96 1277.03 1314.45 31.11
-CDSL 1430.00 1369.66 1336.74 1341.72 30.90
-GODREJPROP 1930.20 1788.72 1758.45 1843.06 30.88
-INDUSINDBK 1003.00 908.47 911.03 919.27 30.86
-CANBK 138.92 128.31 125.34 128.02 29.66
-ASHOKLEY 163.35 162.21 159.65 160.27 28.58
-HINDPETRO 396.35 376.43 366.54 380.64 27.71
-GMRAIRPORT 105.00 98.56 96.70 97.74 27.63
-BAJAJFINSV 1892.00 1820.39 1811.20 1857.27 27.25
-ITC 299.10 283.30 275.51 296.53 27.02
-COROMANDEL 1996.00 1896.16 1874.38 1970.87 26.20
-HDFCAMC 2697.00 2577.36 2499.78 2534.63 25.19
-VOLTAS 1235.00 1116.19 1111.13 1231.19 25.14
-SHRIRAMFIN 972.00 950.45 959.64 960.97 22.14
-KFINTECH 934.90 915.55 901.26 927.53 21.47
-BLUESTARCO 1791.00 1619.25 1585.50 1641.21 21.46
-AUBANK 984.90 956.39 973.40 977.16 21.01
-DIXON 13120.00 12638.08 12742.11 12877.07 20.71"""
-DN = """IDEA 12.15 12.45 12.81 12.42 21.95
-MANAPPURAM 280.50 303.03 312.01 310.43 25.97
-MPHASIS 2420.00 2444.95 2426.78 2425.26 21.01
-OFSS 9766.00 9993.22 10348.50 9997.59 28.63"""
-def rows_of(txt):
-    return pd.DataFrame([x.split() for x in txt.splitlines()], columns=["symbol", "close", "ema_20", "ema_50", "ema_200", "adx_14"]).astype({k: float for k in ["close", "ema_20", "ema_50", "ema_200", "adx_14"]})
-REST = dict(rsi_14=60.0, macd_hist=0.1, rel_volume=1.0, bb_width_pct120=0.5, rs_rank_60=0.5, rs_60=0.0)
-up_rows, dn_rows = rows_of(UP).assign(**REST), rows_of(DN).assign(**REST)
-check("trend labels: the 28 real rows (NIFTY, HDFCBANK, RELIANCE ...) that were above all three averages with ADX 20+ yet called 'range' are now turning_up",
-      len(up_rows) == 28 and (I.add_states(up_rows).trend_state == "turning_up").all())
-check("trend labels: the 4 real mirror rows (IDEA, MANAPPURAM, MPHASIS, OFSS) are now turning_down", len(dn_rows) == 4 and (I.add_states(dn_rows).trend_state == "turning_down").all())
-def ref_trend(r):
-    c_, a_, b_, d_, x = r.close, r.ema_20, r.ema_50, r.ema_200, r.adx_14
-    if not all(np.isfinite([a_, b_, d_, x])):
-        return "n/a"
-    if c_ > a_ > b_ > d_ and x >= 25: return "strong_up"
-    if c_ > b_ > d_ and x >= 20: return "up"
-    if c_ > a_ and c_ > b_ and c_ > d_ and x >= 20: return "turning_up"
-    if c_ < a_ < b_ < d_ and x >= 25: return "strong_down"
-    if c_ < b_ < d_ and x >= 20: return "down"
-    if c_ < a_ and c_ < b_ and c_ < d_ and x >= 20: return "turning_down"
-    return "range"
-r8 = np.random.default_rng(8); m = 30000
-c_ = r8.uniform(50, 150, m)
-rnd = pd.DataFrame(dict(close=c_, ema_20=c_ * r8.uniform(0.85, 1.15, m), ema_50=c_ * r8.uniform(0.85, 1.15, m), ema_200=c_ * r8.uniform(0.85, 1.15, m), adx_14=r8.uniform(5, 60, m), **{k: np.full(m, v) for k, v in REST.items()}))
-rnd.loc[r8.random(m) < 0.03, "ema_200"] = NAN
-rnd.loc[r8.random(m) < 0.03, "adx_14"] = NAN
-check("trend labels: the whole rule matches an independent plain-Python version on 30,000 random rows", (I.add_states(rnd).trend_state.to_numpy() == rnd.apply(ref_trend, axis=1).to_numpy()).all())
-def one(**kw):
-    return I.add_states(pd.DataFrame([dict(dict(close=100.0, ema_20=95.0, ema_50=90.0, ema_200=92.0, adx_14=30.0, **REST), **kw)])).trend_state.iloc[0]
-check("trend labels: ADX 19.99 is a range and 20.0 is turning_up; 50 equal to 200 is still turning_up, 50 above 200 is up (ADX 22) or strong_up (ADX 30)",
-      one(adx_14=19.99) == "range" and one(adx_14=20.0) == "turning_up" and one(ema_200=90.0) == "turning_up" and one(ema_200=89.0, adx_14=22.0) == "up" and one(ema_200=89.0) == "strong_up")
-check("trend labels: below the 20-day average is not turning_up even above the other two; missing data is n/a", one(close=94.0) == "range" and one(ema_200=NAN) == "n/a" and one(adx_14=NAN) == "n/a")
-check("trend labels: the rule text mentions the new labels, and every state column is still documented", "turning_up" in I.STATE_RULES["trend_state"] and set(I.STATE_COLUMNS) == set(I.STATE_RULES))
-
-# ================================================================ 9. through a database
-def build_db():
-    con = duckdb.connect(":memory:")
-    con.execute("CREATE TABLE futures_daily (stock_code VARCHAR, expiry_date DATE, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT, open_interest BIGINT)")
-    con.execute("CREATE TABLE candles_cash (stock_code VARCHAR, interval VARCHAR, ts TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT)")
-    con.execute("CREATE TABLE corporate_actions (nse_symbol VARCHAR, ex_date DATE, kind VARCHAR, breeze_code VARCHAR, factor DOUBLE, purpose VARCHAR, status VARCHAR, observed DOUBLE, t_ratio DOUBLE, override VARCHAR, updated_at TIMESTAMP)")
-    con.execute("CREATE TABLE option_chain_snapshots (snapshot_date DATE, snapshot_label VARCHAR, captured_at TIMESTAMP, stock_code VARCHAR, expiry_date DATE, opt_type VARCHAR, strike_price DOUBLE, ltp DOUBLE, ltt TIMESTAMP, best_bid_price DOUBLE, best_bid_qty BIGINT, best_offer_price DOUBLE, best_offer_qty BIGINT, open DOUBLE, high DOUBLE, low DOUBLE, previous_close DOUBLE, ltp_pct_change DOUBLE, upper_circuit DOUBLE, lower_circuit DOUBLE, total_qty_traded BIGINT, spot_price DOUBLE, ltq BIGINT, open_interest BIGINT, oi_change BIGINT, total_buy_qty BIGINT, total_sell_qty BIGINT, is_stale BOOLEAN)")
-    dates = pd.bdate_range("2026-09-30", "2026-12-07")
-    rows_f, rows_c = [], []
-    for i, d in enumerate(dates):
-        spot = 1000.0 * 1.004 ** i
-        rows_c.append(("AAA", "1day", d.strftime("%Y-%m-%d 00:00:00"), spot, spot, spot, spot, 1000))
-        for exp, start, size in (("2026-12-29", "2026-09-30", 1.0), ("2027-01-25", "2026-10-28", 0.3)):
-            if d < T(start):
-                continue
-            dte = (T(exp) - d).days
-            px = spot * (1 + 0.065 * dte / 365)
-            rows_f.append(("AAA", exp, d.strftime("%Y-%m-%d"), px, px, px, px, int(1000 * size), int(1_000_000 * size * 1.01 ** i)))
-    con.executemany("INSERT INTO futures_daily VALUES (?,?,?,?,?,?,?,?,?)", rows_f)
-    con.executemany("INSERT INTO candles_cash VALUES (?,?,?,?,?,?,?,?)", rows_c)
-    chains = pd.concat([make_chain(code="AAA", snap="2026-12-07", expiry="2026-12-29", spot=1000.0 * 1.004 ** 49)[0],
-                        make_chain(code="AAA", snap="2026-12-08", expiry="2026-12-29", spot=1000.0 * 1.004 ** 50)[0],
-                        make_chain(code="AAA", snap="2026-12-08", expiry="2027-01-25", spot=1000.0 * 1.004 ** 50, smile=lambda m: 0.27)[0],
-                        make_chain(code="AAA", snap="2026-12-08", expiry="2026-12-29", spot=1000.0 * 1.004 ** 50, label="probe")[0]], ignore_index=True)
-    ins = []
-    for r_ in chains.itertuples(index=False):
-        ins.append((r_.snapshot_date.strftime("%Y-%m-%d"), r_.snapshot_label, None, r_.stock_code, r_.expiry_date.strftime("%Y-%m-%d"), r_.opt_type, r_.strike_price, r_.ltp, None,
-                    None, None, None, None, None, None, None, None, None, None, None, int(r_.total_qty_traded), r_.spot_price, None, int(r_.open_interest), int(r_.oi_change), None, None, bool(r_.is_stale)))
-    con.executemany("INSERT INTO option_chain_snapshots VALUES (" + ",".join("?" for _ in range(28)) + ")", ins)
-    return con, chains
-con, chains_db = build_db()
-res = E.load_fno_engine(con)
-fr_ = res["frame"]
-check("the loader returns the futures features, the option summaries, the joined frame, the decisions and notes", set(res) == {"futures", "options", "frame", "decisions", "notes"})
-check("option summaries cover the 3 'eod' chains and the 1 probe chain, and the probe chain is kept apart", len(res["options"]) == 4 and (res["options"].snapshot_label == "probe").sum() == 1)
-dec7 = res["options"][(res["options"].snapshot_label == "eod") & (res["options"].snapshot_date == T("2026-12-08")) & (res["options"].expiry_date == T("2026-12-29"))].iloc[0]
-check("the volatility read from the database is the known 25%", abs(dec7.atm_iv - 0.25) < 1e-6 and abs(res["options"][(res["options"].expiry_date == T("2027-01-25"))].atm_iv.iloc[0] - 0.27) < 1e-6)
-check("the day-to-day change is computed between the 7 and 8 Dec chains of the same expiry (chg_ok True) and nowhere else", int(res["options"].chg_ok.sum()) == 1 and abs(dec7.d_atm_iv) < 1e-6)
-check("the joined frame has the futures columns and the option columns", set(E.OUT_COLUMNS) <= set(fr_.columns) and set(E.OPT_COLUMNS) <= set(fr_.columns))
-row8 = fr_[fr_.trade_date == T("2026-12-08")]
-check("OUTER join: 8 Dec has option data but no futures candle yet, and keeps its row with the futures half blank", len(row8) == 1 and row8.opt_atm_iv.notna().all() and row8.near_ok.isna().all())
-row7 = fr_[fr_.trade_date == T("2026-12-07")]
-check("7 Dec carries both halves", len(row7) == 1 and bool(row7.near_ok.iloc[0]) and row7.opt_atm_iv.notna().all())
-fut_only = fr_[fr_.trade_date < T("2026-12-07")]
-check("earlier days carry futures only (the option half is blank)", fut_only.opt_atm_iv.isna().all() and fut_only.near_ok.notna().all())
-check("the near-month series starts within 40 days of expiry (19 Nov for the 29 Dec contract), not on 30 Sep", fr_[fr_.near_ok.map(lambda v: False if pd.isna(v) else bool(v))].trade_date.min() == T("2026-11-19"))
-check("a steadily rising price with rising open interest is a long buildup on most near-month days that are not near expiry", (res["futures"][res["futures"].near_ok & (res["futures"].dte > 5)].buildup == "long_buildup").mean() > 0.9)
-check("the notes say how little option history exists", any("Only 2 day(s)" in n for n in res["notes"]) or any("day(s) of option-chain history" in n for n in res["notes"]))
-check("reading never writes: the tables are unchanged", con.execute("SELECT count(*) FROM option_chain_snapshots").fetchall()[0][0] == len(chains_db) and con.execute("SELECT count(*) FROM futures_daily").fetchall()[0][0] == 78)
-check("a subset of codes", set(E.load_fno_engine(con, ["AAA"])["futures"].stock_code) == {"AAA"} and len(E.load_fno_engine(con, ["ZZZ"])["options"]) == 0)
-con2 = duckdb.connect(":memory:")
-for ddl in ("CREATE TABLE futures_daily (stock_code VARCHAR, expiry_date DATE, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT, open_interest BIGINT)",
-            "CREATE TABLE candles_cash (stock_code VARCHAR, interval VARCHAR, ts TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT)",
-            "CREATE TABLE corporate_actions (nse_symbol VARCHAR, ex_date DATE, kind VARCHAR, breeze_code VARCHAR, factor DOUBLE, purpose VARCHAR, status VARCHAR, observed DOUBLE, t_ratio DOUBLE, override VARCHAR, updated_at TIMESTAMP)"):
-    con2.execute(ddl)
-con2.executemany("INSERT INTO futures_daily VALUES (?,?,?,?,?,?,?,?,?)", [("AAA", "2026-12-29", "2026-12-01", 1, 1, 1, 1, 1, 1), ("AAA", "2026-12-29", "2026-12-02", 1, 1, 1, 1.01, 1, 2)])
-res2 = E.load_fno_engine(con2)
-check("with no option-chain table the options half is blank and a note says so, with no crash", len(res2["options"]) == 0 and any("option_chain_snapshots" in n or "No option-chain" in n for n in res2["notes"]))
-
-# ================================================================ 10. speed at the real size
-import os
-if os.environ.get("BZW_SKIP_SPEED") == "1":          # only used when the test itself is being tested
-    print(f"\nAll {passed} checks passed (speed test skipped).")
-    raise SystemExit(0)
-def big_chain_set(stocks=224, expiries=2):
-    parts = []
-    for i in range(stocks):
-        for e in ("2026-12-29", "2027-01-25")[:expiries]:
-            parts.append(make_chain(code=f"Z{i:03d}", spot=100.0 + 7 * i, expiry=e, step=max(0.5, round((100.0 + 7 * i) / 200, 1)), n_each=30,
-                                    smile=lambda m, i=i: 0.22 + 0.0005 * (i % 40))[0])
-    return pd.concat(parts, ignore_index=True)
-t0 = time.time()
-bigc = big_chain_set()
-gen = time.time() - t0
-t0 = time.time()
-bs_ = O.summarise_snapshots(bigc)
-secs = time.time() - t0
-print(f"      ({len(bigc):,} option rows in {bs_.shape[0]} chains summarised in {secs:.1f} seconds; building the test data took {gen:.1f} s)")
-check("a full-size snapshot (224 stocks x 2 expiries, about 55,000 option rows) is summarised in under 90 seconds and every chain gets a row", len(bs_) == 448 and secs < 90)
-check("full size: every chain recovered its at-the-money volatility to 1e-6", float(np.abs(bs_.atm_iv.to_numpy() - np.array([0.22 + 0.0005 * (int(c[1:]) % 40) for c in bs_.stock_code])).max()) < 1e-6)
-
+# ================================================================ 8. the record of the verdicts
+CK = pd.DataFrame({"swing_verdict": ["supports"] * 4 + ["neutral"] * 3 + ["against"] * 2 + ["no_data"], "label": [1, 1, 0, np.nan, 1, 0, 0, 0, 0, np.nan], "r_multiple": [2.0, 2.0, -1.0, np.nan, 2.0, -1.0, -1.0, -1.0, -1.0, np.nan]})
+vr = safely(lambda: E.verdict_report(CK, min_n=3), pd.DataFrame()).set_index("verdict")
+check("THE RECORD, by hand: 'supports' has 4 signals of which 3 have an outcome (2 targets, 1 stop): hit rate 2/3, mean R (2 + 2 - 1) / 3 = 1.0 minus the 0.05 cost = 0.95; 'neutral' 3 of 3: hit 1/3, mean R (2 - 1 - 1) / 3 = 0, after cost -0.05; 'against' 2 of 2: hit 0, mean R -1, after cost -1.05; 'no_data' has 1 signal and no outcome",
+      lambda: list(vr.index) == ["supports", "neutral", "against", "no_data", "all"] and vr.loc["supports", "signals"] == 4 and vr.loc["supports", "with_outcome"] == 3 and close(vr.loc["supports", "hit_rate"], 2 / 3) and close(vr.loc["supports", "mean_r_after_cost"], 0.95) and close(vr.loc["neutral", "hit_rate"], 1 / 3) and close(vr.loc["neutral", "mean_r_after_cost"], -0.05)
+      and vr.loc["against", "hit_rate"] == 0.0 and close(vr.loc["against", "mean_r_after_cost"], -1.05) and vr.loc["no_data", "signals"] == 1 and vr.loc["no_data", "with_outcome"] == 0 and math.isnan(vr.loc["no_data", "hit_rate"]))
+check("ALL SIGNALS TOGETHER: 10 signals, 8 with an outcome, 3 targets: hit rate 3/8; and 'enough' is true only where there are at least min_n outcomes (min_n 3: supports, neutral yes; against no; all yes); with the default of 30 nothing here is enough - the figures are noise and are labelled so",
+      lambda: vr.loc["all", "signals"] == 10 and vr.loc["all", "with_outcome"] == 8 and close(vr.loc["all", "hit_rate"], 3 / 8) and list(vr["enough"]) == [True, True, False, False, True] and not E.verdict_report(CK)["enough"].any())
+check("AN EMPTY RECORD is four empty rows and 'all', with no error", lambda: (lambda r_: len(r_) == 5 and (r_["signals"] == 0).all() and r_["hit_rate"].isna().all() and not r_["enough"].any())(E.verdict_report(CK.iloc[0:0])))
+src = (ROOT / "core" / "fno_engine.py").read_text(encoding="utf-8")
+check("THE ENGINE ONLY COMPUTES: no order call, no Breeze library, no network library, no database, no file access", lambda: all(w not in src for w in ("place_order", "breeze_connect", "BreezeConnect", "requests", "urllib", "http://", "https://", "duckdb", "sqlite", "open(", "write_text", "to_parquet", "read_parquet", "to_csv", "pickle")))
 print(f"\nAll {passed} checks passed.")

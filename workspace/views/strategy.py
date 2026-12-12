@@ -87,6 +87,15 @@ def show_futures_position(plan):
                f"Margin: {m['margin']['basis']} (about {money(m['margin']['amount'])}). The stop is mandatory.")
 
 
+def _stored_vix():
+    """The newest India VIX saved by scripts/market_eod.py vix, as (value, date), or None."""
+    try:
+        from core import market_eod
+        return market_eod.latest_vix(sp.data_dir())
+    except Exception:                                                # noqa: BLE001
+        return None
+
+
 def render():
     sp.use_scripts_path()
     st.subheader("Strategy Desk")
@@ -141,7 +150,9 @@ def render():
     use_rank = e[0].checkbox("I know the IV rank", key=K + "userank")
     rank = e[0].number_input("IV rank (0-100)", 0.0, 100.0, 50.0, 1.0, key=K + "rank", disabled=not use_rank)
     rv = e[1].number_input("Realised volatility % (0 = unknown)", 0.0, 200.0, 0.0, 0.5, key=K + "rv")
-    vix = e[2].number_input("India VIX (0 = unknown)", 0.0, 100.0, 0.0, 0.5, key=K + "vix")
+    stored = _stored_vix()
+    vix = e[2].number_input("India VIX (0 = unknown)", 0.0, 100.0, float(stored[0]) if stored else 0.0, 0.5, key=K + "vix",
+                            help=(f"Stored: {stored[0]:.2f} on {stored[1]:%d %b %Y}" if stored else "Run  python scripts/market_eod.py vix  to store India VIX"))
     iv_state = S.pick_iv_state(iv, iv_rank=rank if use_rank else None, vix=vix if vix > 0 else None, realised_vol=rv / 100.0 if rv > 0 else None)
     e[3].metric("IV level", f"{iv_state}" + ("" if iv is None else f" (ATM {iv * 100:.1f}%)"))
     f = st.columns(5)
