@@ -9,7 +9,7 @@ import streamlit as st                                              # noqa: E402
 st.set_page_config(page_title="Breeze Workspace", page_icon=":material/monitoring:", layout="wide", initial_sidebar_state="collapsed")
 
 from workspace import nav, ui                                       # noqa: E402
-from workspace.views import data_health, evidence, fno_move, fno_overview, intraday, screener, signal_lab, signal_lab_fno, stock360, strategy, swing_check, watchlist   # noqa: E402
+from workspace.views import data_health, evidence, fno_move, fno_overview, intraday, screener, signal_lab, signal_lab_fno, stock360, stops_vwap, strategy, swing_check, watchlist   # noqa: E402
 
 ui.inject_css()
 from workspace import auth                                         # noqa: E402
@@ -25,6 +25,7 @@ PAGE_DEFS = [("watchlist", watchlist.render, "Watchlist", ":material/monitoring:
              ("fno_overview", fno_overview.render, "F&O Overview", ":material/dashboard:", "fno-overview", False),
              ("swing_check", swing_check.render, "Swing F&O Check", ":material/rule:", "swing-check", False),
              ("signal_lab_fno", signal_lab_fno.render, "Signal Lab F&O", ":material/science:", "signal-lab-fno", False),
+             ("stops_vwap", stops_vwap.render, "Stops & VWAP", ":material/straighten:", "stops-vwap", False),
              ("data_health", data_health.render, "Data Health", ":material/health_and_safety:", "data-health", False)]
 pages = []
 for key, fn, title, icon, path, default in PAGE_DEFS:
