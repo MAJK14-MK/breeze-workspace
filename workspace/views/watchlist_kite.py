@@ -1,0 +1,385 @@
+"""The Watchlist page, Kite-style (Step 37). Same data, same lists, same session keys as the original page (kept untouched as watchlist_classic.py); the layout is rearranged.
+
+  LEFT   one control line (List | View | Edit), a search box that adds a symbol the moment you pick it, the table (click a row to select it), and a line with the count and  X Remove <symbol>.
+  RIGHT  starts on the SAME line as the list controls: the instrument picker, its name, price, day change and close date, and  Open in Stock 360  - all on one line. The Chart / Indicators / F&O tabs are
+         directly under it, and on the Chart tab  Window | Panels | Overlays  share ONE line (the overlays open from a small menu so they do not wrap).
+  EDIT   (the Edit button) add several symbols, remove symbols, rename the list, create a list, delete a list (asks to confirm), change the layout (Split / Wide / Table), and restore an earlier saved version.
+
+YOUR LISTS ARE KEPT. They are saved in data/workspace/watchlists.json by the same store as before; nothing in the workspace expires or deletes them. Before EVERY change (add, remove, rename, create, delete,
+restore) the file is copied to data/workspace/watchlist_backups/ (the newest 40 versions are kept), so even a deleted list can be brought back from the Edit menu or with
+python scripts/watchlist_tools.py. Rename is done with the store's own create / add / delete steps and is only saved if the new list holds exactly the same symbols in the same order.
+
+If this page ever fails, the workspace shows the original layout instead (see workspace/views/watchlist.py). It only uses the functions the original page used.
+"""
+from __future__ import annotations
+
+import html
+import math
+
+import pandas as pd
+import streamlit as st
+
+from core import watchlist_guard as guard
+from workspace import charts, nav, tables, ui, watchlist_store as store
+
+LAYOUTS = ["Split", "Wide", "Table"]
+DEFAULT_OVERLAYS = ["EMA 20", "EMA 50", "EMA 200"]
+CSS = """<style>
+.wl-head {display:flex; align-items:baseline; gap:0.7rem; flex-wrap:wrap; line-height:1.15; margin:0; padding:0.1rem 0;}
+.wl-sym {font-weight:700; font-size:1.0rem;}
+.wl-name {opacity:0.7; font-size:0.82rem;}
+.wl-price {font-size:1.4rem; font-weight:600; font-variant-numeric:tabular-nums;}
+.wl-chg {font-size:0.85rem; font-weight:600; padding:0.05rem 0.5rem; border-radius:1rem; font-variant-numeric:tabular-nums;}
+.wl-up {color:#0a8f3c; background:rgba(10,143,60,0.12);}
+.wl-down {color:#d92d20; background:rgba(217,45,32,0.12);}
+.wl-flat {opacity:0.75; background:rgba(128,128,128,0.15);}
+.wl-date {opacity:0.65; font-size:0.76rem;}
+</style>"""
+
+
+def _stretch(fn):
+    return ui.stretch(fn)
+
+
+def _num(x):
+    """A finite float, or None."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _msg(res: dict) -> str:
+    parts = []
+    if res["added"]:
+        parts.append("Added " + ", ".join(res["added"]))
+    if res["present"]:
+        parts.append("already in the list: " + ", ".join(res["present"]))
+    if res["unknown"]:
+        parts.append("not found (no daily candles): " + ", ".join(res["unknown"]))
+    if res["full"]:
+        parts.append(f"the list is full ({store.MAX_SYMBOLS} symbols)")
+    return "; ".join(parts) or "Nothing to add."
+
+
+def head_html(r) -> str:
+    """The instrument's name, price, day change and close date as ONE line of HTML (every text from the data is escaped)."""
+    sym = html.escape(str(r["symbol"]))
+    name = html.escape(str(tables.display_name(r["symbol"], r.get("name"))))
+    close, chg = _num(r.get("close")), _num(r.get("chg_1d"))
+    price = "–" if close is None else f"{close:,.2f}"
+    if chg is None:
+        chip = ""
+    else:
+        cls, arrow = ("wl-up", "▲") if chg > 0 else (("wl-down", "▼") if chg < 0 else ("wl-flat", "■"))
+        chip = f"<span class='wl-chg {cls}'>{arrow} {chg * 100:+.2f}%</span>"
+    date = html.escape(str(r.get("px_date"))[:10])
+    return f"<div class='wl-head'><span class='wl-sym'>{sym}</span><span class='wl-name'>{name}</span><span class='wl-price'>{price}</span>{chip}<span class='wl-date'>Close of {date}</span></div>"
+
+
+def symbol_from_selection(selection, order):
+    """The symbol of the clicked table row, or None. `selection` is Streamlit's dataframe state (rows are positions in the table as given)."""
+    try:
+        rows = list(selection["selection"]["rows"]) if selection else []
+    except (KeyError, TypeError):
+        return None
+    if rows and isinstance(rows[0], int) and 0 <= rows[0] < len(order):
+        return order[rows[0]]
+    return None
+
+
+def _on_table_select():
+    sym = symbol_from_selection(st.session_state.get("wl_table"), st.session_state.get("wl_order", []))
+    if sym:
+        st.session_state["wl_symbol"] = sym
+
+
+# ================================================================ the actions (callbacks): each reloads the file, changes it, copies the old file, saves
+def make_actions(path, valid) -> dict:
+    def _load():
+        w, _ = store.load(path, valid)
+        pick = st.session_state.get("wl_list")
+        w.active = pick if pick in w.lists else w.active
+        return w
+
+    def _commit(w, toast):
+        guard.backup(path)
+        store.save(path, w)
+        st.session_state["wl_toast"] = toast
+
+    def _quick_add():
+        sym = st.session_state.get("wl_quick_add")
+        st.session_state["wl_quick_add"] = None
+        if not sym:
+            return
+        w = _load()
+        res = store.add_symbols(w, sym, valid)
+        if res["added"]:
+            _commit(w, _msg(res))
+        else:
+            st.session_state["wl_toast"] = _msg(res)
+
+    def _add():
+        w = _load()
+        res = store.add_symbols(w, st.session_state.get("wl_add", ""), valid)
+        if res["added"]:
+            _commit(w, _msg(res))
+        else:
+            st.session_state["wl_toast"] = _msg(res)
+        st.session_state["wl_add"] = ""
+
+    def _remove():
+        w = _load()
+        gone = store.remove_symbols(w, st.session_state.get("wl_remove", []))
+        if gone:
+            _commit(w, "Removed " + ", ".join(gone))
+        else:
+            st.session_state["wl_toast"] = "Nothing selected."
+        st.session_state["wl_remove"] = []
+
+    def _remove_selected():
+        sym = st.session_state.get("wl_symbol")
+        w = _load()
+        gone = store.remove_symbols(w, [sym] if sym else [])
+        if gone:
+            _commit(w, "Removed " + ", ".join(gone))
+        else:
+            st.session_state["wl_toast"] = "Nothing to remove."
+
+    def _create():
+        w = _load()
+        before = set(w.lists)
+        ok, text = store.create_list(w, st.session_state.get("wl_new", ""))
+        if ok:
+            made = [n for n in w.lists if n not in before]
+            if len(made) == 1:
+                w.active = made[0]
+            guard.backup(path)
+            store.save(path, w)
+            st.session_state["wl_list"] = w.active
+            st.session_state["wl_new"] = ""
+        st.session_state["wl_toast"] = text
+
+    def _rename():
+        new = (st.session_state.get("wl_rename") or "").strip()
+        w = _load()
+        old = w.active
+        if not new:
+            st.session_state["wl_toast"] = "Type the new name first."
+            return
+        if new == old:
+            st.session_state["wl_toast"] = "That is already its name."
+            return
+        syms = list(w.symbols())
+        before = set(w.lists)
+        ok, text = store.create_list(w, new)
+        if not ok:
+            st.session_state["wl_toast"] = text
+            return
+        made = [n for n in w.lists if n not in before]
+        if len(made) != 1:
+            st.session_state["wl_toast"] = "The list was not renamed (the new list could not be created cleanly). Nothing was changed."
+            return
+        w.active = made[0]
+        if syms:
+            store.add_symbols(w, ", ".join(syms), valid)
+        if list(w.symbols()) != syms:
+            st.session_state["wl_toast"] = "The list was not renamed: its symbols could not be copied exactly, so nothing was changed."
+            return
+        ok2, text2 = store.delete_list(w, old)
+        if not ok2:
+            st.session_state["wl_toast"] = "The list was not renamed: " + text2
+            return
+        w.active = made[0]
+        guard.backup(path)
+        store.save(path, w)
+        st.session_state["wl_list"] = made[0]
+        st.session_state["wl_rename"] = ""
+        st.session_state["wl_toast"] = f"Renamed {old} to {made[0]}."
+
+    def _delete_ask():
+        st.session_state["wl_confirm_delete"] = st.session_state.get("wl_list")
+
+    def _delete_cancel():
+        st.session_state.pop("wl_confirm_delete", None)
+
+    def _delete_do():
+        st.session_state.pop("wl_confirm_delete", None)
+        w = _load()
+        ok, text = store.delete_list(w, w.active)
+        if ok:
+            guard.backup(path)
+            store.save(path, w)
+            st.session_state["wl_list"] = w.active
+        st.session_state["wl_toast"] = text
+
+    def _restore():
+        name = st.session_state.get("wl_restore_pick")
+        st.session_state["wl_restore_pick"] = None
+        if not name:
+            return
+        try:
+            guard.restore(path, name)
+            st.session_state["wl_toast"] = f"Restored the version of {guard.label(name)}."
+        except guard.GuardError as e:
+            st.session_state["wl_toast"] = str(e)
+
+    return {"quick_add": _quick_add, "add": _add, "remove": _remove, "remove_selected": _remove_selected, "create": _create, "rename": _rename,
+            "delete_ask": _delete_ask, "delete_cancel": _delete_cancel, "delete_do": _delete_do, "restore": _restore}
+
+
+def _editor(path, wl, symbols, actions):
+    """The Edit menu. No columns inside it (the workspace already nests two levels of columns around it)."""
+    with st.popover("✎ Edit", **_stretch(st.popover)):
+        st.caption(f"List: {wl.active} · saved in {path}")
+        st.text_input("Add several symbols", key="wl_add", placeholder="RELIANCE, TCS, SBIN")
+        st.button("Add", key="wl_add_btn", on_click=actions["add"])
+        st.multiselect("Remove symbols", options=symbols, key="wl_remove")
+        st.button("Remove selected", key="wl_remove_btn", on_click=actions["remove"])
+        st.divider()
+        st.text_input("Rename this list", key="wl_rename", placeholder=wl.active)
+        st.button("Rename", key="wl_rename_btn", on_click=actions["rename"])
+        st.text_input("New list", key="wl_new", placeholder="Banks")
+        st.button("Create list", key="wl_create_btn", on_click=actions["create"])
+        if st.session_state.get("wl_confirm_delete") == wl.active:
+            st.warning(f"Delete the list '{wl.active}' and all its symbols? An earlier version stays in the saved versions below.")
+            st.button("Yes, delete it", key="wl_delete_yes", on_click=actions["delete_do"])
+            st.button("Cancel", key="wl_delete_no", on_click=actions["delete_cancel"])
+        else:
+            st.button("Delete this list…", key="wl_delete_btn", on_click=actions["delete_ask"], disabled=len(wl.lists) <= 1)
+        st.divider()
+        st.segmented_control("Layout", LAYOUTS, default="Split", key="wl_layout")
+        described = guard.describe_backups(path)
+        if described:
+            labels = dict(described)
+            st.selectbox("Restore an earlier version", [n for n, _ in described], index=None, key="wl_restore_pick", format_func=lambda n: labels.get(n, n), placeholder="Choose a saved version…")
+            st.button("Restore it", key="wl_restore_btn", on_click=actions["restore"], disabled=not st.session_state.get("wl_restore_pick"))
+        else:
+            st.caption("No earlier versions yet: one is saved before every change.")
+
+
+# ================================================================ the right-hand side
+def _chart_tab(view, r):
+    h = ui.history_for(r["stock_code"], view)
+    if h.empty:
+        st.info("No chart history is stored for this instrument.")
+        return
+    c1, c2, c3 = st.columns([2.3, 2.7, 1.5], vertical_alignment="center")
+    with c1:
+        win = st.segmented_control("Window", list(charts.WINDOWS), default="6M", key="wl_window", label_visibility="collapsed") or "6M"
+    with c2:
+        pan = st.pills("Panels", charts.PANELS, selection_mode="multi", default=["Volume", "RSI"], key="wl_panels", label_visibility="collapsed") or []
+    with c3:
+        n = len(st.session_state.get("wl_overlays", DEFAULT_OVERLAYS) or [])
+        with st.popover(f"Overlays ({n})", **_stretch(st.popover)):
+            over = st.pills("Overlays", charts.OVERLAYS, selection_mode="multi", default=DEFAULT_OVERLAYS, key="wl_overlays", label_visibility="collapsed") or []
+    for name, ch in charts.build_panels(h, win, tuple(over), tuple(pan)):
+        st.altair_chart(ch, **_stretch(st.altair_chart))
+    st.caption("Prices are split- and bonus-adjusted. Candles: green closed above the open, red below.")
+
+
+def _indicator_tab(r):
+    rows = pd.DataFrame(tables.indicator_rows(r), columns=["Group", "Indicator", "Value", "Reading"])
+    st.dataframe(rows, hide_index=True, height=min(38 * len(rows) + 40, 700), **_stretch(st.dataframe))
+    for w in tables.data_warnings(r):
+        st.caption("⚠ " + w)
+    st.caption("States describe what the numbers show today. They are not forecasts, and their thresholds are untested until Step 20.")
+
+
+def _fno_tab(r):
+    if not (r.get("has_futures") or r.get("has_options")):
+        st.info("No futures or option data for this instrument." if not r.get("has_fno") else "This instrument has F&O, but nothing is stored for it yet.")
+    rows = pd.DataFrame(tables.fno_rows(r), columns=["Section", "Metric", "Value", "Note"])
+    st.dataframe(rows, hide_index=True, height=min(38 * len(rows) + 40, 700), **_stretch(st.dataframe))
+    for w in tables.data_warnings(r):
+        st.caption("⚠ " + w)
+
+
+def _detail(view, row, order):
+    """Header on one line (picker | name, price, change, date | Open in Stock 360), then the tabs."""
+    c1, c2, c3 = st.columns([1.6, 5.0, 1.8], vertical_alignment="center")
+    with c1:
+        st.selectbox("Instrument", order, key="wl_symbol", label_visibility="collapsed")
+    with c2:
+        st.markdown(head_html(row), unsafe_allow_html=True)
+    with c3:
+        nav.open_button("stock360", "Open in Stock 360", "wl_open_360", s360_request=row["symbol"])
+    tabs = st.tabs(["Chart", "Indicators", "F&O"])
+    with tabs[0]:
+        _chart_tab(view, row)
+    with tabs[1]:
+        _indicator_tab(row)
+    with tabs[2]:
+        _fno_tab(row)
+
+
+# ================================================================ the page
+def render():
+    view = ui.load_snapshot()
+    if view.universe is None:
+        ui.show_snapshot_problem(view.status)
+        return
+    st.markdown(CSS, unsafe_allow_html=True)
+    u = view.universe
+    valid = set(u["symbol"])
+    path = ui.watchlist_path()
+    wl, warnings = store.load(path, valid)
+    if warnings:
+        for w in warnings:
+            st.warning(w)
+        guard.backup(path)
+        store.save(path, wl)
+    names = list(wl.lists)
+    if st.session_state.get("wl_list") not in names:
+        st.session_state["wl_list"] = wl.active if wl.active in names else names[0]
+    wl.active = st.session_state["wl_list"]
+    if st.session_state.get("wl_list_saved") != wl.active:
+        store.save(path, wl)
+        st.session_state["wl_list_saved"] = wl.active
+    toast = st.session_state.pop("wl_toast", None)
+    if toast:
+        st.toast(toast)
+    symbols = wl.symbols()
+    order = [s for s in symbols if s in valid]
+    st.session_state["wl_order"] = order
+    if order and st.session_state.get("wl_symbol") not in order:
+        st.session_state["wl_symbol"] = order[0]
+    actions = make_actions(path, valid)
+    layout = st.session_state.get("wl_layout") or "Split"
+    if layout not in LAYOUTS:
+        layout = "Split"
+    if layout == "Table":
+        left, right = st.container(), st.container()
+    else:
+        left, right = st.columns([5, 7] if layout == "Split" else [8, 6], gap="medium")
+    has_rows = False
+    with left:
+        top = st.columns([2.1, 3.7, 1.4] if layout != "Table" else [2.2, 4.5, 1.3, 4])
+        with top[0]:
+            st.selectbox("List", names, key="wl_list", label_visibility="collapsed")
+        with top[1]:
+            table_view = st.segmented_control("View", list(tables.VIEWS), default="Overview", key="wl_view", label_visibility="collapsed") or "Overview"
+        with top[2]:
+            _editor(path, wl, symbols, actions)
+        st.selectbox("Add a symbol", sorted(valid - set(symbols)), index=None, key="wl_quick_add", placeholder="＋  Search a symbol to add (type to search)",
+                     label_visibility="collapsed", on_change=actions["quick_add"])
+        table = tables.build_table(u, symbols, table_view)
+        if table.empty or not order:
+            st.info("This list is empty. Search a symbol above to add the first one.")
+        else:
+            has_rows = True
+            cfg = {h: st.column_config.NumberColumn(h, format=f) for h, f in tables.column_formats(table_view).items()}
+            cfg["Symbol"] = st.column_config.TextColumn("Symbol", width="small")
+            st.dataframe(tables.style_table(table), hide_index=True, height=min(36 * len(table) + 40, 640), column_config=cfg, on_select=_on_table_select,
+                         selection_mode="single-row", key="wl_table", **_stretch(st.dataframe))
+            b1, b2 = st.columns([3, 2], vertical_alignment="center")
+            with b1:
+                st.caption(f"{len(order)} symbol(s) · click a row to see it" + (" on the right" if layout != "Table" else " below"))
+            with b2:
+                st.button(f"✕ Remove {st.session_state['wl_symbol']}", key="wl_remove_sel", on_click=actions["remove_selected"], **_stretch(st.button))
+    if has_rows:
+        sym = st.session_state["wl_symbol"]
+        row = u[u["symbol"] == sym].iloc[0]
+        with right:
+            _detail(view, row, order)
