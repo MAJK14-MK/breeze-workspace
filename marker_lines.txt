@@ -1,0 +1,200 @@
+﻿
+  scripts\check_history.py:32:
+  scripts\check_history.py:33:inst = {c: (s, bool(i)) for s, c, i in con.execute(
+  scripts\check_history.py:34:    "SELECT nse_symbol, breeze_code, is_index FROM 
+instruments").fetchall()}
+  scripts\check_history.py:35:status = {}
+  scripts\check_history.py:36:try:
+  scripts\check_history.py:37:    status = {c: (bool(d), t) for c, d, t in con.execute(
+> scripts\check_history.py:38:        "SELECT stock_code, backfill_done, checked_through FROM 
+history_status").fetchall()}
+  scripts\check_history.py:39:except Exception:
+  scripts\check_history.py:40:    pass
+  scripts\check_history.py:41:
+  scripts\check_history.py:42:newest = df["ts"].max()
+  scripts\check_history.py:43:summary, moves = [], []
+  scripts\check_history.py:44:for code, g in df.groupby("stock_code"):
+  scripts\collect_fno.py:81:print(f"Expiry dates read from {fno_path.name}: {len(expiries)} 
+underlyings.")
+  scripts\collect_fno.py:82:if age >= 3:
+  scripts\collect_fno.py:83:    print(f"WARNING: that file is {age} days old. Contracts that 
+expired since then may still be listed "
+  scripts\collect_fno.py:84:          "and new ones missing. Add --refresh-master to download a 
+fresh copy.")
+  scripts\collect_fno.py:85:
+  scripts\collect_fno.py:86:symbols = [s for s in args.symbols.split(",")] if args.symbols else 
+None
+> scripts\collect_fno.py:87:print(f"Latest finished trading day: {exp} | clock: {now:%Y-%m-%d 
+%H:%M}"
+  scripts\collect_fno.py:88:      + (f" | chain label: {label}" if label else ""))
+  scripts\collect_fno.py:89:
+  scripts\collect_fno.py:90:chain_jobs, fut_jobs, notes = [], [], []
+  scripts\collect_fno.py:91:if do_chains:
+  scripts\collect_fno.py:92:    chain_syms = fno.read_symbol_file(args.chain_file)
+  scripts\collect_fno.py:93:    uni, n1 = fno.select_universe(con, "all" if args.chain_scope == 
+"all" else "core", symbols, chain_syms)
+  scripts\download_history.py:61:target = history.target_start(now.date(), args.years)
+  scripts\download_history.py:62:plans = {i["code"]: history.plan_calls(con, i["code"], exp, 
+target, args.chunk_days) for i in instruments}
+  scripts\download_history.py:63:total = sum(plans.values())
+  scripts\download_history.py:64:today_calls = con.execute("SELECT calls FROM api_calls_daily 
+WHERE day = ?", [now.date()]).fetchall()
+  scripts\download_history.py:65:today_calls = int(today_calls[0][0]) if today_calls else 0
+  scripts\download_history.py:66:
+> scripts\download_history.py:67:print(f"Instruments: {len(instruments)} | latest finished 
+trading day: {exp} | history from: {target}")
+  scripts\download_history.py:68:print(f"Calls needed (upper bound): {total} | already used 
+today: {today_calls} | run limit: {args.max_calls}")
+  scripts\download_history.py:69:up_to_date = sum(1 for v in plans.values() if v == 0)
+  scripts\download_history.py:70:print(f"Already up to date: {up_to_date} | to fetch: 
+{len(instruments) - up_to_date}")
+  scripts\download_history.py:71:if total > args.max_calls:
+  scripts\download_history.py:72:    print(f"This will take about {-(-total // args.max_calls)} 
+runs at the current limit.")
+  scripts\download_history.py:73:if args.dry_run:
+  core\fno.py:1:"""F&O data collection: daily futures candles and option-chain snapshots.
+  core\fno.py:2:
+  core\fno.py:3:Two jobs, both safe to stop and run again:
+  core\fno.py:4:
+  core\fno.py:5:FUTURES  For each F&O instrument, the nearest N live contracts (default 2).
+  core\fno.py:6:         Each contract is fetched from its last stored day to the latest
+> core\fno.py:7:         finished trading day, so a contract's whole life is stored as it
+  core\fno.py:8:         trades. Contracts that have already expired are not requested here.
+  core\fno.py:9:
+  core\fno.py:10:CHAINS   For indices and your chosen stocks, the nearest N option expiries,
+  core\fno.py:11:         calls and puts. Breeze gives only the CURRENT chain, so a missed day
+  core\fno.py:12:         cannot be recovered later. This is the data that cannot be backfilled.
+  core\fno.py:13:
+  core\fno.py:31:from core.history import MARKET_CLOSE, expected_complete
+  core\fno.py:32:
+  core\fno.py:33:DDL = """
+  core\fno.py:34:CREATE TABLE IF NOT EXISTS futures_status (
+  core\fno.py:35:    stock_code      VARCHAR,
+  core\fno.py:36:    expiry_date     DATE,
+> core\fno.py:37:    checked_through DATE,
+  core\fno.py:38:    updated_at      TIMESTAMP,
+  core\fno.py:39:    PRIMARY KEY (stock_code, expiry_date)
+  core\fno.py:40:)
+  core\fno.py:41:"""
+  core\fno.py:42:DATE_FORMATS = ("%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
+  core\fno.py:43:LTT_FORMAT = "%d-%b-%Y %H:%M:%S"
+  core\fno.py:168:    r = con.execute("SELECT min(trade_date), max(trade_date), count(*) FROM 
+futures_daily "
+  core\fno.py:169:                    "WHERE stock_code = ? AND expiry_date = ?", [code, 
+expiry]).fetchall()[0]
+  core\fno.py:170:    return _to_date(r[0]), _to_date(r[1]), int(r[2])
+  core\fno.py:171:
+  core\fno.py:172:
+  core\fno.py:173:def _fut_checked(con, code, expiry):
+> core\fno.py:174:    r = con.execute("SELECT checked_through FROM futures_status WHERE 
+stock_code = ? AND expiry_date = ?",
+  core\fno.py:175:                    [code, expiry]).fetchall()
+  core\fno.py:176:    return _to_date(r[0][0]) if r else None
+  core\fno.py:177:
+  core\fno.py:178:
+  core\fno.py:179:def _set_fut_checked(con, code, expiry, d):
+> core\fno.py:180:    con.execute("INSERT OR REPLACE INTO futures_status (stock_code, 
+expiry_date, checked_through, updated_at) "
+  core\fno.py:181:                "VALUES (?, ?, ?, ?)", [code, expiry, d, datetime.now()])
+  core\fno.py:182:
+  core\fno.py:183:
+  core\fno.py:184:def clean_futures(df: pd.DataFrame):
+  core\fno.py:185:    if df.empty:
+  core\fno.py:186:        return df, 0
+  core\hf_sync.py:96:    # so the sequence of the restored database carries on from the right 
+place.
+  core\hf_sync.py:97:    Spec("collection_log", _cols("job:VARCHAR started_at:TIMESTAMP 
+finished_at:TIMESTAMP status:VARCHAR "
+  core\hf_sync.py:98:                                 "rows_written:BIGINT calls_used:INTEGER 
+message:VARCHAR"),
+  core\hf_sync.py:99:         ("id",), replace=False),
+  core\hf_sync.py:100:    Spec("api_calls_daily", _cols("day:DATE calls:INTEGER"), ("day",)),
+  core\hf_sync.py:101:    Spec("history_status", _cols("stock_code:VARCHAR bar_interval:VARCHAR 
+backfill_done:BOOLEAN "
+> core\hf_sync.py:102:                                 "checked_through:DATE 
+updated_at:TIMESTAMP"),
+  core\hf_sync.py:103:         ("stock_code", "bar_interval")),
+> core\hf_sync.py:104:    Spec("futures_status", _cols("stock_code:VARCHAR expiry_date:DATE 
+checked_through:DATE updated_at:TIMESTAMP"),
+  core\hf_sync.py:105:         ("stock_code", "expiry_date")),
+  core\hf_sync.py:106:    Spec("corporate_actions", _cols("nse_symbol:VARCHAR ex_date:DATE 
+kind:VARCHAR breeze_code:VARCHAR "
+  core\hf_sync.py:107:                                    "factor:DOUBLE purpose:VARCHAR 
+status:VARCHAR observed:DOUBLE "
+  core\hf_sync.py:108:                                    "t_ratio:DOUBLE override:VARCHAR 
+updated_at:TIMESTAMP"),
+  core\hf_sync.py:109:         ("nse_symbol", "ex_date", "kind")),
+  core\hf_sync.py:110:)
+  core\history.py:1:"""Daily candle history for NSE cash stocks and indices.
+  core\history.py:2:
+  core\history.py:3:Download once, then add the newest candles each day.
+  core\history.py:4:
+  core\history.py:5:How it works for each instrument:
+  core\history.py:6:  1. Newest first. If nothing is stored, fetch the latest chunk. Otherwise
+> core\history.py:7:     fetch from the last stored day to the latest finished trading day.
+  core\history.py:8:  2. Then go backwards, one chunk at a time, until the requested number of
+  core\history.py:9:     years is covered. Each chunk is saved before the next is requested, so
+  core\history.py:10:     the stored range is always one unbroken block and a stopped run simply
+  core\history.py:11:     resumes where it left off.
+  core\history.py:12:  3. A small table (history_status) remembers "backfill finished" and 
+"checked
+  core\history.py:13:     up to this date", so holidays and weekends never cause repeated calls.
+  core\history.py:33:
+  core\history.py:34:HISTORY_DDL = """
+  core\history.py:35:CREATE TABLE IF NOT EXISTS history_status (
+  core\history.py:36:    stock_code      VARCHAR,
+  core\history.py:37:    bar_interval    VARCHAR,
+  core\history.py:38:    backfill_done   BOOLEAN DEFAULT FALSE,
+> core\history.py:39:    checked_through DATE,
+  core\history.py:40:    updated_at      TIMESTAMP,
+  core\history.py:41:    PRIMARY KEY (stock_code, bar_interval)
+  core\history.py:42:)
+  core\history.py:43:"""
+  core\history.py:44:
+  core\history.py:45:
+  core\history.py:87:        'WHERE stock_code = ? AND "interval" = ?', [code, BAR]).fetchall()[0]
+  core\history.py:88:    return _to_date(r[0]), _to_date(r[1]), int(r[2])
+  core\history.py:89:
+  core\history.py:90:
+  core\history.py:91:def get_status(con, code: str):
+  core\history.py:92:    rows = con.execute(
+> core\history.py:93:        "SELECT backfill_done, checked_through FROM history_status "
+  core\history.py:94:        "WHERE stock_code = ? AND bar_interval = ?", [code, BAR]).fetchall()
+  core\history.py:95:    if not rows:
+  core\history.py:96:        return False, None
+  core\history.py:97:    return bool(rows[0][0]), _to_date(rows[0][1])
+  core\history.py:98:
+  core\history.py:99:
+  core\history.py:100:def update_status(con, code: str, done=None, checked=None) -> None:
+  core\history.py:101:    cur_done, cur_checked = get_status(con, code)
+  core\history.py:102:    done = cur_done if done is None else done
+  core\history.py:103:    checked = cur_checked if checked is None else checked
+  core\history.py:104:    con.execute(
+  core\history.py:105:        "INSERT OR REPLACE INTO history_status "
+> core\history.py:106:        "(stock_code, bar_interval, backfill_done, checked_through, 
+updated_at) "
+  core\history.py:107:        "VALUES (?, ?, ?, ?, ?)", [code, BAR, bool(done), checked, 
+datetime.now()])
+  core\history.py:108:
+  core\history.py:109:
+  core\history.py:110:# ---------------------------------------------------------------- planning
+  core\history.py:111:def plan_calls(con, code: str, exp: date, target: date, chunk_days: int) -> 
+int:
+  core\history.py:112:    """Upper-bound estimate of the calls this instrument needs."""
+  core\history.py:183:        if start <= target:
+  core\history.py:184:            done = True
+  core\history.py:185:        elif raw_len < CAP_WARN_ROWS and first > start + 
+timedelta(days=LISTED_GAP_DAYS):
+  core\history.py:186:            done = True
+  core\history.py:187:            note("listed later than the requested start")
+  core\history.py:188:        update_status(con, code, done=done)
+> core\history.py:189:    elif checked is None or checked < exp:          # update to the latest 
+finished day
+  core\history.py:190:        if mx <= exp:
+  core\history.py:191:            fetch(mx, exp)
+  core\history.py:192:        update_status(con, code, checked=exp)
+  core\history.py:193:
+  core\history.py:194:    if not done:                                    # go backwards in chunks
+  core\history.py:195:        while True:
+
+

@@ -17,3 +17,4 @@ data/
 *.db
 _hf_test.txt
 logs/
+*.tmp

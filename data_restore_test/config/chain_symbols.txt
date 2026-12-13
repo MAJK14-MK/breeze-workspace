@@ -1,0 +1,8 @@
+# Stocks whose option chains are collected every day (one NSE symbol per line).
+# Indices are always included. Only F&O stocks work here.
+# Each stock adds 4 calls a day (2 expiries x calls and puts). Edit freely.
+TATASTEEL
+HDFCBANK
+BALRAMCHIN
+CANBK
+HINDALCO

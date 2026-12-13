@@ -36,7 +36,8 @@ if str(ROOT) not in sys.path:
 from core import launcher as LN
 
 MENU = [("day", "Full trading day"), ("evening", "Evening jobs (VWAP, evening routine, backup)"), ("morning", "Morning routine"), ("poller", "Intraday poller only"),
-        ("workspace", "Open the workspace"), ("key", "Enter today's session key only")]
+        ("workspace", "Open the workspace"), ("key", "Enter today's session key only"),
+        ("check", "Check the day (what is done, what is missed, what to run)")]
 
 
 def safe_print(text: str = ""):
@@ -118,9 +119,22 @@ def menu(ctx, rec: str, reason: str) -> str:
         ctx.say("Type a number from the list.")
 
 
+def run_check_day(root: Path, say=safe_print) -> int:
+    """Menu entry 7 / `go.py check`: run scripts/check_day.py (read-only: it only runs your three existing checks and summarises them). Needs no session key and makes no Breeze call."""
+    path = root / "scripts" / "check_day.py"
+    if not path.exists():
+        say("STOP: scripts/check_day.py was not found. Save it into the scripts folder.")
+        return 1
+    try:
+        return subprocess.run([sys.executable, str(path), "--root", str(root)], cwd=str(root)).returncode
+    except KeyboardInterrupt:
+        say("\nStopped.")
+        return 130
+
+
 def main(argv=None, ctx=None) -> int:
     ap = argparse.ArgumentParser(description="One command for the whole day. See the top of this file.")
-    ap.add_argument("plan", nargs="?", choices=list(LN.PLANS))
+    ap.add_argument("plan", nargs="?", choices=list(LN.PLANS) + ["check"])
     ap.add_argument("--plan", dest="show_only", action="store_true", help="show the plan and run nothing")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--with-workspace", action="store_true")
@@ -142,6 +156,8 @@ def main(argv=None, ctx=None) -> int:
         if plan == "quit":
             return 0
     try:
+        if plan == "check":
+            return run_check_day(root, ctx.say)
         if plan == "key":
             LN.preflight([], ctx, need_key_prep=True)
             LN.acquire_session_key(ctx, force=True)

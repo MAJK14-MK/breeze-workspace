@@ -311,7 +311,9 @@ def build_world_project(name, signals, candles, extra_instruments=None, with_db=
         con.execute('CREATE TABLE candles_cash (stock_code VARCHAR, "interval" VARCHAR, ts TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE)')
         con.executemany("INSERT INTO candles_cash VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [(r.symbol, "1day", r.date.to_pydatetime(), r.open, r.high, r.low, r.close, r.volume) for r in candles.itertuples()] + [("S00", "5minute", datetime(2026, 1, 5, 9, 45), 1.0, 1.0, 1.0, 1.0, 0.0)])
         con.execute("CREATE TABLE instruments (nse_symbol VARCHAR, breeze_code VARCHAR, is_index BOOLEAN, has_fno BOOLEAN, mapping_status VARCHAR)")
-        con.executemany("INSERT INTO instruments VALUES (?, ?, ?, ?, ?)", extra_instruments or [])
+        if extra_instruments:
+            con.executemany("INSERT INTO instruments VALUES (?, ?, ?, ?, ?)", 
+        extra_instruments)
         con.close()
     return root
 def run_lab(root, setup=None):
