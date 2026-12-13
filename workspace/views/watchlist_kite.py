@@ -1,13 +1,17 @@
-"""The Watchlist page, Kite-style (Step 37). Same data, same lists, same session keys as the original page (kept untouched as watchlist_classic.py); the layout is rearranged.
+"""The Watchlist page, Kite-style (Step 37, updated in Step 38). Same data, same lists, same session keys as the original page (kept untouched as watchlist_classic.py); the layout is rearranged.
 
-  LEFT   one control line (List | View | Edit), a search box that adds a symbol the moment you pick it, the table (click a row to select it), and a line with the count and  X Remove <symbol>.
+  LEFT   one control line (List | View | Edit), a search box that adds a symbol the moment you pick it, the table (click a row to select it), and a line with the count, ▲ ▼ (move the selected symbol up or
+         down) and  ✕ Remove <symbol>.
   RIGHT  starts on the SAME line as the list controls: the instrument picker, its name, price, day change and close date, and  Open in Stock 360  - all on one line. The Chart / Indicators / F&O tabs are
-         directly under it, and on the Chart tab  Window | Panels | Overlays  share ONE line (the overlays open from a small menu so they do not wrap).
-  EDIT   (the Edit button) add several symbols, remove symbols, rename the list, create a list, delete a list (asks to confirm), change the layout (Split / Wide / Table), and restore an earlier saved version.
+         directly under it. STEP 38: the CONTENT of each tab (the charts, the indicator table, the F&O table) is in its own SCROLL PANEL of fixed height, so you scroll the details without moving the list on
+         the left, and the header, the tabs and the Window | Panels | Overlays line stay where they are. The panel's height is chosen in the Edit menu (Compact / Standard / Tall).
+  EDIT   (the Edit button) add several symbols, remove symbols, rename the list, create a list, delete a list (asks to confirm), change the layout (Split / Wide / Table), the detail panel height, the order
+         (selected symbol to the top, sort A to Z, move this list earlier or later), and restore an earlier saved version.
 
-YOUR LISTS ARE KEPT. They are saved in data/workspace/watchlists.json by the same store as before; nothing in the workspace expires or deletes them. Before EVERY change (add, remove, rename, create, delete,
-restore) the file is copied to data/workspace/watchlist_backups/ (the newest 40 versions are kept), so even a deleted list can be brought back from the Edit menu or with
+YOUR LISTS ARE KEPT. They are saved in data/workspace/watchlists.json by the same store as before; nothing in the workspace expires or deletes them. Before EVERY change (add, remove, move, sort, rename,
+create, delete, restore) the file is copied to data/workspace/watchlist_backups/ (the newest 40 versions are kept), so even a deleted list can be brought back from the Edit menu or with
 python scripts/watchlist_tools.py. Rename is done with the store's own create / add / delete steps and is only saved if the new list holds exactly the same symbols in the same order.
+Moving only reorders the symbols of the list: the same symbols, in another order.
 
 If this page ever fails, the workspace shows the original layout instead (see workspace/views/watchlist.py). It only uses the functions the original page used.
 """
@@ -24,6 +28,8 @@ from workspace import charts, nav, tables, ui, watchlist_store as store
 
 LAYOUTS = ["Split", "Wide", "Table"]
 DEFAULT_OVERLAYS = ["EMA 20", "EMA 50", "EMA 200"]
+PANEL_HEIGHTS = {"Compact": 440, "Standard": 560, "Tall": 700}
+DEFAULT_PANEL = "Standard"
 CSS = """<style>
 .wl-head {display:flex; align-items:baseline; gap:0.7rem; flex-wrap:wrap; line-height:1.15; margin:0; padding:0.1rem 0;}
 .wl-sym {font-weight:700; font-size:1.0rem;}
@@ -34,6 +40,7 @@ CSS = """<style>
 .wl-down {color:#d92d20; background:rgba(217,45,32,0.12);}
 .wl-flat {opacity:0.75; background:rgba(128,128,128,0.15);}
 .wl-date {opacity:0.65; font-size:0.76rem;}
+[class*="st-key-wl_scroll"] {max-height: calc(100vh - 17rem);}
 </style>"""
 
 
@@ -89,10 +96,34 @@ def symbol_from_selection(selection, order):
     return None
 
 
+def table_key() -> str:
+    """The key of the table widget. It changes after the rows are reordered or the selected one is removed, so the table starts without a stale highlighted row (a table's selection is by position)."""
+    return st.session_state.get("wl_table_key", "wl_table")
+
+
+def _new_table_key():
+    n = st.session_state.get("wl_table_n", 0) + 1
+    st.session_state["wl_table_n"] = n
+    st.session_state["wl_table_key"] = f"wl_table_{n}"
+
+
 def _on_table_select():
-    sym = symbol_from_selection(st.session_state.get("wl_table"), st.session_state.get("wl_order", []))
+    sym = symbol_from_selection(st.session_state.get(table_key()), st.session_state.get("wl_order", []))
     if sym:
         st.session_state["wl_symbol"] = sym
+
+
+def move_symbol(symbols: list, symbol, delta: int):
+    """`symbols` with `symbol` moved `delta` places (-1 up, +1 down); None when it is not there or would leave the list. The same symbols, only another order."""
+    cur = list(symbols)
+    if symbol not in cur:
+        return None
+    i = cur.index(symbol)
+    j = i + delta
+    if not (0 <= j < len(cur)):
+        return None
+    cur[i], cur[j] = cur[j], cur[i]
+    return cur
 
 
 # ================================================================ the actions (callbacks): each reloads the file, changes it, copies the old file, saves
@@ -144,8 +175,50 @@ def make_actions(path, valid) -> dict:
         gone = store.remove_symbols(w, [sym] if sym else [])
         if gone:
             _commit(w, "Removed " + ", ".join(gone))
+            _new_table_key()
         else:
             st.session_state["wl_toast"] = "Nothing to remove."
+
+    def _reorder(change, toast):
+        """Save the active list with its symbols in another order. `change(list) -> new list or None`."""
+        w = _load()
+        cur = list(w.lists.get(w.active, []))
+        new = change(cur)
+        if new is None or new == cur or sorted(new) != sorted(cur):
+            st.session_state["wl_toast"] = "Nothing to move."
+            return
+        w.lists[w.active] = new
+        _commit(w, toast)
+        _new_table_key()
+
+    def _up():
+        sym = st.session_state.get("wl_symbol")
+        _reorder(lambda cur: move_symbol(cur, sym, -1), f"Moved {sym} up.")
+
+    def _down():
+        sym = st.session_state.get("wl_symbol")
+        _reorder(lambda cur: move_symbol(cur, sym, +1), f"Moved {sym} down.")
+
+    def _to_top():
+        sym = st.session_state.get("wl_symbol")
+        _reorder(lambda cur: ([sym] + [s for s in cur if s != sym]) if sym in cur else None, f"Moved {sym} to the top.")
+
+    def _sort():
+        _reorder(lambda cur: sorted(cur), "Sorted A to Z.")
+
+    def _move_list(delta):
+        w = _load()
+        names = list(w.lists)
+        if w.active not in names:
+            return
+        i = names.index(w.active)
+        j = i + delta
+        if not (0 <= j < len(names)):
+            st.session_state["wl_toast"] = "Nothing to move."
+            return
+        names[i], names[j] = names[j], names[i]
+        w.lists = {n: w.lists[n] for n in names}
+        _commit(w, f"Moved the list {w.active} " + ("earlier." if delta < 0 else "later."))
 
     def _create():
         w = _load()
@@ -226,7 +299,8 @@ def make_actions(path, valid) -> dict:
             st.session_state["wl_toast"] = str(e)
 
     return {"quick_add": _quick_add, "add": _add, "remove": _remove, "remove_selected": _remove_selected, "create": _create, "rename": _rename,
-            "delete_ask": _delete_ask, "delete_cancel": _delete_cancel, "delete_do": _delete_do, "restore": _restore}
+            "delete_ask": _delete_ask, "delete_cancel": _delete_cancel, "delete_do": _delete_do, "restore": _restore,
+            "up": _up, "down": _down, "to_top": _to_top, "sort": _sort, "list_earlier": lambda: _move_list(-1), "list_later": lambda: _move_list(+1)}
 
 
 def _editor(path, wl, symbols, actions):
@@ -249,7 +323,14 @@ def _editor(path, wl, symbols, actions):
         else:
             st.button("Delete this list…", key="wl_delete_btn", on_click=actions["delete_ask"], disabled=len(wl.lists) <= 1)
         st.divider()
+        st.caption("Order (the selected symbol is the one shown on the right)")
+        st.button("Move the selected symbol to the top", key="wl_to_top", on_click=actions["to_top"], disabled=len(symbols) < 2)
+        st.button("Sort this list A to Z", key="wl_sort", on_click=actions["sort"], disabled=len(symbols) < 2)
+        st.button("Move this list earlier", key="wl_list_earlier", on_click=actions["list_earlier"], disabled=len(wl.lists) < 2 or list(wl.lists)[0] == wl.active)
+        st.button("Move this list later", key="wl_list_later", on_click=actions["list_later"], disabled=len(wl.lists) < 2 or list(wl.lists)[-1] == wl.active)
+        st.divider()
         st.segmented_control("Layout", LAYOUTS, default="Split", key="wl_layout")
+        st.segmented_control("Detail panel height", list(PANEL_HEIGHTS), default=DEFAULT_PANEL, key="wl_panel")
         described = guard.describe_backups(path)
         if described:
             labels = dict(described)
@@ -260,6 +341,21 @@ def _editor(path, wl, symbols, actions):
 
 
 # ================================================================ the right-hand side
+def panel_height() -> int:
+    return PANEL_HEIGHTS.get(st.session_state.get("wl_panel") or DEFAULT_PANEL, PANEL_HEIGHTS[DEFAULT_PANEL])
+
+
+def _scroll_box(name: str):
+    """A container of fixed height that scrolls inside itself (its content never moves the list on the left). On a Streamlit too old for a keyed or sized container it falls back to a plain one."""
+    h = panel_height()
+    for kw in ({"height": h, "key": f"wl_scroll_{name}"}, {"height": h}, {}):
+        try:
+            return st.container(**kw)
+        except TypeError:
+            continue
+    return st.container()
+
+
 def _chart_tab(view, r):
     h = ui.history_for(r["stock_code"], view)
     if h.empty:
@@ -274,30 +370,33 @@ def _chart_tab(view, r):
         n = len(st.session_state.get("wl_overlays", DEFAULT_OVERLAYS) or [])
         with st.popover(f"Overlays ({n})", **_stretch(st.popover)):
             over = st.pills("Overlays", charts.OVERLAYS, selection_mode="multi", default=DEFAULT_OVERLAYS, key="wl_overlays", label_visibility="collapsed") or []
-    for name, ch in charts.build_panels(h, win, tuple(over), tuple(pan)):
-        st.altair_chart(ch, **_stretch(st.altair_chart))
-    st.caption("Prices are split- and bonus-adjusted. Candles: green closed above the open, red below.")
+    with _scroll_box("chart"):
+        for name, ch in charts.build_panels(h, win, tuple(over), tuple(pan)):
+            st.altair_chart(ch, **_stretch(st.altair_chart))
+        st.caption("Prices are split- and bonus-adjusted. Candles: green closed above the open, red below.")
 
 
 def _indicator_tab(r):
     rows = pd.DataFrame(tables.indicator_rows(r), columns=["Group", "Indicator", "Value", "Reading"])
-    st.dataframe(rows, hide_index=True, height=min(38 * len(rows) + 40, 700), **_stretch(st.dataframe))
-    for w in tables.data_warnings(r):
-        st.caption("⚠ " + w)
-    st.caption("States describe what the numbers show today. They are not forecasts, and their thresholds are untested until Step 20.")
+    with _scroll_box("ind"):
+        st.dataframe(rows, hide_index=True, height=38 * len(rows) + 40, **_stretch(st.dataframe))
+        for w in tables.data_warnings(r):
+            st.caption("⚠ " + w)
+        st.caption("States describe what the numbers show today. They are not forecasts, and their thresholds are untested until Step 20.")
 
 
 def _fno_tab(r):
-    if not (r.get("has_futures") or r.get("has_options")):
-        st.info("No futures or option data for this instrument." if not r.get("has_fno") else "This instrument has F&O, but nothing is stored for it yet.")
     rows = pd.DataFrame(tables.fno_rows(r), columns=["Section", "Metric", "Value", "Note"])
-    st.dataframe(rows, hide_index=True, height=min(38 * len(rows) + 40, 700), **_stretch(st.dataframe))
-    for w in tables.data_warnings(r):
-        st.caption("⚠ " + w)
+    with _scroll_box("fno"):
+        if not (r.get("has_futures") or r.get("has_options")):
+            st.info("No futures or option data for this instrument." if not r.get("has_fno") else "This instrument has F&O, but nothing is stored for it yet.")
+        st.dataframe(rows, hide_index=True, height=38 * len(rows) + 40, **_stretch(st.dataframe))
+        for w in tables.data_warnings(r):
+            st.caption("⚠ " + w)
 
 
 def _detail(view, row, order):
-    """Header on one line (picker | name, price, change, date | Open in Stock 360), then the tabs."""
+    """Header on one line (picker | name, price, change, date | Open in Stock 360), then the tabs; the content of each tab scrolls in its own panel."""
     c1, c2, c3 = st.columns([1.6, 5.0, 1.8], vertical_alignment="center")
     with c1:
         st.selectbox("Instrument", order, key="wl_symbol", label_visibility="collapsed")
@@ -372,11 +471,16 @@ def render():
             cfg = {h: st.column_config.NumberColumn(h, format=f) for h, f in tables.column_formats(table_view).items()}
             cfg["Symbol"] = st.column_config.TextColumn("Symbol", width="small")
             st.dataframe(tables.style_table(table), hide_index=True, height=min(36 * len(table) + 40, 640), column_config=cfg, on_select=_on_table_select,
-                         selection_mode="single-row", key="wl_table", **_stretch(st.dataframe))
-            b1, b2 = st.columns([3, 2], vertical_alignment="center")
+                         selection_mode="single-row", key=table_key(), **_stretch(st.dataframe))
+            idx = order.index(st.session_state["wl_symbol"])
+            b1, b2, b3, b4 = st.columns([2.6, 0.7, 0.7, 2.2], vertical_alignment="center")
             with b1:
                 st.caption(f"{len(order)} symbol(s) · click a row to see it" + (" on the right" if layout != "Table" else " below"))
             with b2:
+                st.button("▲", key="wl_up", on_click=actions["up"], disabled=idx == 0, help="Move the selected symbol up", **_stretch(st.button))
+            with b3:
+                st.button("▼", key="wl_down", on_click=actions["down"], disabled=idx == len(order) - 1, help="Move the selected symbol down", **_stretch(st.button))
+            with b4:
                 st.button(f"✕ Remove {st.session_state['wl_symbol']}", key="wl_remove_sel", on_click=actions["remove_selected"], **_stretch(st.button))
     if has_rows:
         sym = st.session_state["wl_symbol"]

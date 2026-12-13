@@ -85,7 +85,7 @@ check("THE RIGHT COLUMN STARTS WITH THE HEADER ROW, AT THE SAME HEIGHT AS THE LI
       lambda: type(rc[0]).__name__ == "Block" and {"wl_symbol", "wl_open_360"} <= keys_in(rc[0]) and any("wl-head" in getattr(x, "value", "") for x in walk(rc[0])) and [t.label for t in A.tabs] == ["Chart", "Indicators", "F&O"] and len(rc) == 2 and not any(getattr(s, "label", "") == "Selected instrument" for s in A.selectbox))
 chart_tab = A.tabs[0]
 ct = list(chart_tab.children.values())
-check("ON THE CHART TAB WINDOW, PANELS AND OVERLAYS ARE ONE ROW (the first thing in the tab), the overlays opening from a small menu so they do not wrap; below it only the charts and the caption", lambda: type(ct[0]).__name__ == "Block" and {"wl_window", "wl_panels", "wl_overlays"} <= keys_in(ct[0]) and sum(type(x).__name__ == "ButtonGroup" for x in walk(chart_tab)) == 3 and sum("vega_lite_chart" in str(getattr(x, "type", "")) for x in ct) == 3 and type(ct[-1]).__name__ == "Caption")
+check("ON THE CHART TAB WINDOW, PANELS AND OVERLAYS ARE ONE ROW (the first thing in the tab), the overlays opening from a small menu so they do not wrap; below it only the charts and the caption", lambda: type(ct[0]).__name__ == "Block" and {"wl_window", "wl_panels", "wl_overlays"} <= keys_in(ct[0]) and sum(type(x).__name__ == "ButtonGroup" for x in walk(chart_tab)) == 3 and sum("vega_lite_chart" in str(getattr(x, "type", "")) for x in walk(chart_tab)) == 3 and type(ct[-1]).__name__ == "Block")
 def outer_weights(at):
     """The widths (as shares of the row) of the two outer columns, or None when the page has no outer columns."""
     row = next(x for x in at.main.children.values() if type(x).__name__ == "Block")

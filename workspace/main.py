@@ -37,6 +37,11 @@ try:
     nav_bar = theme.navigation(st, pages, position="top")
 except TypeError:                                                   # an older Streamlit without a top navigation bar
     nav_bar = st.navigation(pages)
-auth.sign_out_button()
-ui.render_header(ui.load_snapshot())
+try:
+    from workspace import account                                  # noqa: E402
+except ImportError:                                                 # the account module is missing: the old two lines
+    auth.sign_out_button()
+    ui.render_header(ui.load_snapshot())
+else:
+    account.top_row(ui)                                             # 'Prices to ...', the Account menu and Sign out on ONE line
 nav_bar.run()
