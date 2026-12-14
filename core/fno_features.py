@@ -36,7 +36,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import opt_greeks as G
 from core import signal_lab as L
 
@@ -81,7 +81,7 @@ def _signatures(chains: pd.DataFrame) -> pd.DataFrame:
 
 
 def cached_daily_metrics(chains: pd.DataFrame, cache_file, window_pct=E.WALL_WINDOW_PCT, rate: float = G.RATE) -> tuple:
-    """(core.fno_engine.daily_metrics of `chains`, number of symbol-days that were worked out this time). With a cache file, only the symbol-days that are not in it (or whose chain rows changed, or that were
+    """(core.fno_metrics.daily_metrics of `chains`, number of symbol-days that were worked out this time). With a cache file, only the symbol-days that are not in it (or whose chain rows changed, or that were
     stored with other settings) are worked out; the rest are read back. The file is replaced atomically and a damaged or foreign file is simply ignored and rebuilt. The result equals a fresh
     daily_metrics, row for row."""
     if cache_file is None or not len(chains):

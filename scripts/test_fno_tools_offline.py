@@ -29,7 +29,7 @@ if ENGINE != "duckdb":
     sqlite3.register_adapter(date, lambda d_: d_.isoformat())
     sqlite3.register_adapter(datetime, lambda d_: d_.isoformat(" "))
 from core import fno_data as FD
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import opt_greeks as G
 from core import swing_log as SL
 import fno_tools as TOOLS

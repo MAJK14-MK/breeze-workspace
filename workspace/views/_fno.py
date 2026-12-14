@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import fno_data as FD
-from core import fno_engine as E
+from core import fno_metrics as E
 from workspace.views import _support as sp
 
 HISTORY_DAYS = 60

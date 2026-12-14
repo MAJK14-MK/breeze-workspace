@@ -3,14 +3,14 @@ the OI walls (support and resistance) and whether the floor is rising, the max-p
 Pick a symbol to see its days one by one.
 
 It describes the market; it does not say buy or sell. The figures come from your own stored chains and futures, read by core/fno_data.py (which looks up what your columns are called instead of assuming) and worked
-out by core/fno_engine.py. It sits BESIDE your F&O Move page and changes nothing. It only reads."""
+out by core/fno_metrics.py. It sits BESIDE your F&O Move page and changes nothing. It only reads."""
 from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
 
 from core import fno_data as FD
-from core import fno_engine as E
+from core import fno_metrics as E
 from workspace.views import _fno as F
 from workspace.views import _support as sp
 

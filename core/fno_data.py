@@ -1,4 +1,4 @@
-"""Reads the F&O data your database already holds (end-of-day option chains, futures, daily candles) into clean tables for core/fno_engine.py, WITHOUT assuming column names.
+"""Reads the F&O data your database already holds (end-of-day option chains, futures, daily candles) into clean tables for core/fno_metrics.py, WITHOUT assuming column names.
 
 WHY. The Step 31 pages were built before anyone had looked inside option_chain_snapshots and futures_daily, so this layer asks the database what the columns are called (PRAGMA table_info), matches them against
 the usual names, and says plainly what it found and what is missing. Nothing is guessed silently: a column that can not be matched is listed, the facts that depend on it are left empty, and the page that shows

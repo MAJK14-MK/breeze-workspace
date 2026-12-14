@@ -1,4 +1,4 @@
-"""Offline test of core/fno_engine.py (the F&O engine: buildup, streaks, OI walls, PCR, max pain, rising floor, basis, IV rank, expected move, the overview and the swing verdict). No network, no Breeze, no database.
+"""Offline test of core/fno_metrics.py (the F&O engine: buildup, streaks, OI walls, PCR, max pain, rising floor, basis, IV rank, expected move, the overview and the swing verdict). No network, no Breeze, no database.
 
 Every figure is worked out BY HAND from small constructed examples (the arithmetic is in each check's text), and the implied volatilities are checked against the volatility the test PLANTED in the option prices
 (a chain is priced at a known volatility, so the right answer is known before the engine runs). A small world of four symbols over six days - one in a long buildup run with a rising floor, one in a short buildup with a
@@ -13,7 +13,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import opt_greeks as G
 
 passed = 0
@@ -247,6 +247,6 @@ check("THE RECORD, by hand: 'supports' has 4 signals of which 3 have an outcome 
 check("ALL SIGNALS TOGETHER: 10 signals, 8 with an outcome, 3 targets: hit rate 3/8; and 'enough' is true only where there are at least min_n outcomes (min_n 3: supports, neutral yes; against no; all yes); with the default of 30 nothing here is enough - the figures are noise and are labelled so",
       lambda: vr.loc["all", "signals"] == 10 and vr.loc["all", "with_outcome"] == 8 and close(vr.loc["all", "hit_rate"], 3 / 8) and list(vr["enough"]) == [True, True, False, False, True] and not E.verdict_report(CK)["enough"].any())
 check("AN EMPTY RECORD is four empty rows and 'all', with no error", lambda: (lambda r_: len(r_) == 5 and (r_["signals"] == 0).all() and r_["hit_rate"].isna().all() and not r_["enough"].any())(E.verdict_report(CK.iloc[0:0])))
-src = (ROOT / "core" / "fno_engine.py").read_text(encoding="utf-8")
+src = (ROOT / "core" / "fno_metrics.py").read_text(encoding="utf-8")
 check("THE ENGINE ONLY COMPUTES: no order call, no Breeze library, no network library, no database, no file access", lambda: all(w not in src for w in ("place_order", "breeze_connect", "BreezeConnect", "requests", "urllib", "http://", "https://", "duckdb", "sqlite", "open(", "write_text", "to_parquet", "read_parquet", "to_csv", "pickle")))
 print(f"\nAll {passed} checks passed.")

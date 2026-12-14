@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from core import fno_data as FD
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import swing_log as SL
 
 HISTORY_DAYS = 60

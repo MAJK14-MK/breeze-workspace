@@ -1,4 +1,4 @@
-"""The Phase 3 record: for each day's logged signals, the swing F&O verdict (core/fno_engine.swing_verdict) saved next to the signal, so that after 4 weeks the verdicts can be set against what actually
+"""The Phase 3 record: for each day's logged signals, the swing F&O verdict (core/fno_metrics.swing_verdict) saved next to the signal, so that after 4 weeks the verdicts can be set against what actually
 happened (the roadmap's exit test for Phase 3: 'running alongside Pick Tracker for 4 weeks').
 
   data/fno_checks/checks_YYYY-MM-DD.parquet     one file per signal day, written once (never overwritten unless asked), atomically
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import signal_lab as L
 
 CHECK_DIR = "fno_checks"

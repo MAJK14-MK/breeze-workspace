@@ -28,7 +28,7 @@ for module_name, pip_name in (("lightgbm", "lightgbm"), ("sklearn", "scikit-lear
         missing.append(pip_name)
 if missing:
     raise SystemExit("STOP: this test needs " + ", ".join(missing) + ". Run:  pip install " + " ".join(missing))
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import fno_features as FF
 from core import opt_greeks as G
 from core import signal_lab as L

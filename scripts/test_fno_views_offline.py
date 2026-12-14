@@ -30,7 +30,7 @@ if ENGINE != "duckdb":
     sqlite3.register_adapter(datetime, lambda d_: d_.isoformat(" "))
 from streamlit.testing.v1 import AppTest
 from core import fno_data as FD
-from core import fno_engine as E
+from core import fno_metrics as E
 from core import opt_greeks as G
 from core import swing_log as SL
 from workspace.views import fno_overview as OV
