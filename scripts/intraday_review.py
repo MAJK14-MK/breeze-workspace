@@ -1,16 +1,18 @@
-"""Step 40: the week review of the intraday collection and a PAPER replay of the Phase 4 filters. READ-ONLY: no Breeze call, no session key, nothing in the database is changed.
+"""Step 40 (v2): the week review of the intraday collection and a PAPER replay of the Phase 4 filters. READ-ONLY: no Breeze call, no session key, nothing in the database is changed.
 
     python scripts/intraday_review.py week                    the last 10 weekdays: end-of-day chain stored?, intraday polls, gaps, failed chains, calls, VWAP files; and the Phase 1 exit check
     python scripts/intraday_review.py week --days 15 --to 2026-12-18
     python scripts/intraday_review.py replay                  every day with intraday data: the opening-range breakout, with and without the PCR and VWAP filters
-    python scripts/intraday_review.py replay --or-minutes 30 --from 2026-12-14 --to 2026-12-18
+    python scripts/intraday_review.py replay --or-minutes 30 --pcr-tol 0.03 --from 2026-12-14 --to 2026-12-18
 
 WHAT THE REPLAY DOES (paper only; it describes what the rules WOULD have done, it is not a signal):
   Opening range   the highest and lowest spot of the polls from 09:15 for --or-minutes (default 15).
   Breakout        the first later poll whose spot is above the range (long) or below it (short). One trade per underlying per day.
-  PCR filter      agrees when the put/call ratio at the breakout is higher than at the end of the range for a long (lower for a short).
+  PCR filter      the change of the put/call ratio from the end of the range to the breakout. It AGREES when it moved the trade's way (up for a long, down for a short), is AGAINST when it moved the
+                  other way, and is NEUTRAL when the move is smaller than --pcr-tol (default 0.02: a change of a few thousandths is noise, not positioning).
   VWAP filter     agrees when the index FUTURE closed above its running VWAP at the breakout minute for a long (below for a short). Needs the day's file from scripts/vwap.py fetch; otherwise 'no data'.
-  Exit            the stop is the other side of the range; otherwise the last poll of the day. Result in index points, before any costs.
+  Exit            the stop is the other side of the range; otherwise the last poll of the day. Results in index points and in % of the entry (the summary uses %, so NIFTY and Bank Nifty add up
+                  fairly), before any costs.
 It reads the nearest expiry's summary lines (spot and PCR), so it works at the 3-minute poll spacing: a real fill would differ. A handful of days proves nothing; the log is meant to grow for 4 to 8 weeks.
 The report is also saved as a CSV in data/reviews/.
 Exit codes: 0 done | 1 a problem that needs attention (named in the output).
@@ -34,6 +36,7 @@ import intraday as IN                      # noqa: E402  scripts/intraday.py: th
 from core import vwap as VW                # noqa: E402
 
 OR_DEFAULT = 15
+PCR_TOL_DEFAULT = 0.02
 PHASE1_DAYS = 10
 VWAP_ALIASES = {"CNXBAN": ("CNXBAN", "BANKNIFTY", "NIFTYBANK"), "NIFTY": ("NIFTY", "NIFTY50")}
 
@@ -73,6 +76,7 @@ def day_row(data, day: date, eod: set, eod_ok: bool) -> dict:
     gaps = [e for e in ev if e.get("kind") == "gap"]
     stops = [e for e in ev if e.get("kind") == "stop"]
     bad_q = int((summ["quality"].astype(str) != "ok").sum()) if len(summ) and "quality" in summ.columns else 0
+    chains = summ.groupby("underlying")["expiry"].nunique().to_dict() if len(summ) else {}
     vsyms = VW.list_symbols(data, day)
     vbars = {s: len(VW.read_bars(data, day, s)) for s in vsyms}
     return {"day": day, "eod_chain": ("yes" if day in eod else "MISSING") if eod_ok else "?", "polls": len(polled),
@@ -80,7 +84,8 @@ def day_row(data, day: date, eod: set, eod_ok: bool) -> dict:
             "gap_slots": sum(int(g.get("slots") or 0) for g in gaps),
             "failed": sum(1 for e in ev if e.get("kind") == "chain" and e.get("status") == "failed"),
             "calls": IN.calls_in_events(ddir), "stopped": stops[-1].get("reason") if stops else "-",
-            "quality_notes": bad_q, "vwap": ", ".join(f"{s} {n}" for s, n in vbars.items()) or "none"}
+            "quality_notes": bad_q, "expiries": ", ".join(f"{k} {v}" for k, v in sorted(chains.items())) or "-",
+            "vwap": ", ".join(f"{s} {n}" for s, n in vbars.items()) or "none"}
 
 
 def cmd_week(args, data, db, say) -> int:
@@ -94,21 +99,23 @@ def cmd_week(args, data, db, say) -> int:
         say(f"note: the end-of-day chain dates could not be read ({err}). Close the workspace and run this again for that column.")
     rows = [day_row(data, d, eod, err is None) for d in days]
     say(f"Intraday week review (read-only), {days[0]:%a %d %b} to {days[-1]:%a %d %b %Y}")
-    say(f"{'day':<12}{'EOD chain':<10}{'polls':>6}  {'first':<6}{'last':<6}{'gap slots':>10}{'failed':>8}{'calls':>7}  {'stopped':<12}{'notes':>6}  VWAP bars")
+    say(f"{'day':<12}{'EOD chain':<10}{'polls':>6}  {'first':<6}{'last':<6}{'gap slots':>10}{'failed':>8}{'calls':>7}  {'stopped':<10}{'notes':>6}  {'expiries polled':<20} VWAP bars")
     for r in rows:
-        say(f"{r['day']:%a %d %b}  {r['eod_chain']:<10}{r['polls']:>6}  {r['first']:<6}{r['last']:<6}{r['gap_slots']:>10}{r['failed']:>8}{r['calls']:>7}  {str(r['stopped']):<12}{r['quality_notes']:>6}  {r['vwap']}")
+        say(f"{r['day']:%a %d %b}  {r['eod_chain']:<10}{r['polls']:>6}  {r['first']:<6}{r['last']:<6}{r['gap_slots']:>10}{r['failed']:>8}{r['calls']:>7}  {str(r['stopped']):<10}{r['quality_notes']:>6}  {r['expiries']:<20} {r['vwap']}")
     full = IN.slot_times(days[-1], IN.DEFAULT_EVERY)
-    say(f"\n(A full session at {IN.DEFAULT_EVERY}-minute spacing is {len(full)} polls; a full VWAP day is {VW.EXPECTED_BARS} bars.)")
+    say(f"\n(A full session at {IN.DEFAULT_EVERY}-minute spacing is {len(full)} polls; a full VWAP day is {VW.EXPECTED_BARS} bars; 'expiries polled' is how many expiries each underlying had.)")
     problems = []
     for r in rows:
-        if r["polls"] and r["polls"] < len(full) and r["gap_slots"]:
+        if r["polls"] and r["gap_slots"]:
             problems.append(f"{r['day']:%a %d %b}: {r['gap_slots']} poll time(s) missed")
         if r["failed"]:
             problems.append(f"{r['day']:%a %d %b}: {r['failed']} chain(s) failed")
         if r["stopped"] not in ("complete", "-"):
             problems.append(f"{r['day']:%a %d %b}: the poller stopped early ({r['stopped']})")
+        if r["polls"] and any(f" {IN.DEFAULT_N_EXPIRIES}" not in f" {x.split()[-1]}" for x in r["expiries"].split(", ") if x != "-"):
+            problems.append(f"{r['day']:%a %d %b}: an underlying was polled for fewer than {IN.DEFAULT_N_EXPIRIES} expiries ({r['expiries']}); see the poller's start line for that day")
         if r["eod_chain"] == "MISSING":
-            problems.append(f"{r['day']:%a %d %b}: no end-of-day chain (an exchange holiday, or the evening routine did not run)")
+            problems.append(f"{r['day']:%a %d %b}: no end-of-day chain (an exchange holiday, collection not started yet, or the evening routine did not run)")
     if err is None:
         run = 0
         for d in reversed(days):
@@ -167,13 +174,13 @@ def vwap_side_at(bars: pd.DataFrame, t: pd.Timestamp):
     return "above" if c > v else ("below" if c < v else None)
 
 
-def replay_day(series: pd.DataFrame, or_minutes: int, day: date, bars=None) -> dict | None:
-    """One underlying, one day. None when there is no range or no breakout."""
+def replay_day(series: pd.DataFrame, or_minutes: int, day: date, bars=None, pcr_tol: float = PCR_TOL_DEFAULT) -> dict | None:
+    """One underlying, one day. None when there is no range."""
     if len(series) < 3:
         return None
     start = pd.Timestamp(datetime.combine(day, datetime.min.time())) + pd.Timedelta(hours=IN.OPEN[0], minutes=IN.OPEN[1])
     end_or = start + pd.Timedelta(minutes=or_minutes)
-    rng = series[(series["t"] >= start) & (series["t"] < end_or)]
+    rng = series[(series["t"] >= start - pd.Timedelta(minutes=2)) & (series["t"] < end_or)]       # a poll stamped 09:14:5x belongs to the 09:15 slot
     after = series[series["t"] >= end_or].reset_index(drop=True)
     if len(rng) < 2 or not len(after):
         return None
@@ -196,14 +203,17 @@ def replay_day(series: pd.DataFrame, or_minutes: int, day: date, bars=None) -> d
     pts = (exit_px - entry) if side == "long" else (entry - exit_px)
     pcr_b = row["pcr"]
     if np.isnan(pcr_or) or pd.isna(pcr_b):
-        pcr_ok = "no data"
+        pcr_ok, pcr_move = "no data", np.nan
     else:
-        pcr_ok = "yes" if (pcr_b > pcr_or if side == "long" else pcr_b < pcr_or) else "no"
+        pcr_move = float(pcr_b) - pcr_or
+        signed = pcr_move if side == "long" else -pcr_move               # > 0: the PCR moved the trade's way
+        pcr_ok = "neutral" if abs(pcr_move) < pcr_tol else ("yes" if signed > 0 else "no")
     vs = vwap_side_at(bars, row["t"])
     vwap_ok = "no data" if vs is None else ("yes" if vs == ("above" if side == "long" else "below") else "no")
     return {"breakout": side, "or_high": hi, "or_low": lo, "entry_time": f"{row['t']:%H:%M}", "entry": entry, "stop": stop, "exit_time": f"{exit_t:%H:%M}",
-            "exit": exit_px, "exit_by": how, "points": round(pts, 1), "pcr_at_or_end": None if np.isnan(pcr_or) else round(pcr_or, 3),
-            "pcr_at_breakout": None if pd.isna(pcr_b) else round(float(pcr_b), 3), "pcr_agrees": pcr_ok, "vwap_agrees": vwap_ok}
+            "exit": exit_px, "exit_by": how, "points": round(pts, 1), "pct": round(pts / entry * 100, 3),
+            "pcr_at_or_end": None if np.isnan(pcr_or) else round(pcr_or, 3), "pcr_at_breakout": None if pd.isna(pcr_b) else round(float(pcr_b), 3),
+            "pcr_move": None if np.isnan(pcr_move) else round(pcr_move, 3), "pcr_agrees": pcr_ok, "vwap_agrees": vwap_ok}
 
 
 def intraday_days(data) -> list:
@@ -217,10 +227,28 @@ def intraday_days(data) -> list:
 
 
 def group_line(name, df) -> str:
+    """In % of the entry, so NIFTY and Bank Nifty trades add up fairly (Bank Nifty points are about 2.5 times NIFTY points)."""
     if not len(df):
-        return f"  {name:<34} trades 0"
-    wins = int((df["points"] > 0).sum())
-    return f"  {name:<34} trades {len(df):>3}   winners {wins:>3} ({wins / len(df) * 100:4.0f}%)   avg {df['points'].mean():+8.1f} pts   total {df['points'].sum():+9.1f} pts"
+        return f"  {name:<34} trades   0"
+    wins = int((df["pct"] > 0).sum())
+    return (f"  {name:<34} trades {len(df):>3}   winners {wins:>3} ({wins / len(df) * 100:4.0f}%)   avg {df['pct'].mean():+7.3f}%   "
+            f"total {df['pct'].sum():+7.3f}%   worst {df['pct'].min():+7.3f}%")
+
+
+def summary_lines(show: pd.DataFrame, codes: list, pcr_tol: float) -> list:
+    out = [f"Summary (in % of the entry price, before costs; a PCR move smaller than {pcr_tol:g} counts as neutral)", group_line("Every breakout", show)]
+    for code in codes:
+        out.append(group_line(f"  {code} only", show[show["underlying"] == code]))
+    out += [group_line("PCR agrees", show[show["pcr_agrees"] == "yes"]), group_line("PCR neutral", show[show["pcr_agrees"] == "neutral"]),
+            group_line("PCR against", show[show["pcr_agrees"] == "no"]), group_line("Skip only when PCR is against", show[show["pcr_agrees"] != "no"]),
+            group_line("VWAP agrees", show[show["vwap_agrees"] == "yes"]), group_line("VWAP against", show[show["vwap_agrees"] == "no"]),
+            group_line("PCR not against + VWAP agrees", show[(show["pcr_agrees"] != "no") & (show["vwap_agrees"] == "yes")])]
+    sides = sorted(show["breakout"].unique())
+    if len(sides) == 1:
+        out.append(f"\nNote: every breakout in this range was a {sides[0]}. A filter can only be judged properly on days that break both ways.")
+    if len(show) and (show["vwap_agrees"] == "yes").all():
+        out.append("Note: VWAP agreed with every trade, so it filtered nothing in this range.")
+    return out
 
 
 def cmd_replay(args, data, say) -> int:
@@ -240,7 +268,7 @@ def cmd_replay(args, data, say) -> int:
             ser = nearest_series(summ, code, d)
             sym = vwap_symbol(data, d, code)
             bars = VW.read_bars(data, d, sym) if sym else None
-            r = replay_day(ser, args.or_minutes, d, bars)
+            r = replay_day(ser, args.or_minutes, d, bars, args.pcr_tol)
             if r is None:
                 continue
             rows.append({"day": d.isoformat(), "underlying": code, "vwap_file": sym or "-", **r})
@@ -248,28 +276,25 @@ def cmd_replay(args, data, say) -> int:
         say("No day had enough polls for an opening range.")
         return 1
     df = pd.DataFrame(rows)
-    say(f"Paper replay of the opening-range breakout ({args.or_minutes}-minute range), {days[0]:%d %b} to {days[-1]:%d %b %Y}. Index points, before costs. Not a signal.\n")
+    say(f"Paper replay of the opening-range breakout ({args.or_minutes}-minute range), {days[0]:%d %b} to {days[-1]:%d %b %Y}. Before costs. Not a signal.\n")
     show = df[df["breakout"] != "none"]
     for _, r in df.iterrows():
         if r["breakout"] == "none":
             say(f"  {r['day']} {r['underlying']:<7} no breakout of {r['or_low']:,.1f} - {r['or_high']:,.1f}")
         else:
-            say(f"  {r['day']} {r['underlying']:<7} {r['breakout']:<5} {r['entry_time']} at {r['entry']:,.1f} -> {r['exit_by']} {r['exit_time']} at {r['exit']:,.1f}: "
-                f"{r['points']:+.1f} pts | PCR agrees: {r['pcr_agrees']} | VWAP agrees: {r['vwap_agrees']}")
-    say("\nSummary")
-    say(group_line("Every breakout", show))
-    say(group_line("PCR agrees", show[show["pcr_agrees"] == "yes"]))
-    say(group_line("PCR disagrees", show[show["pcr_agrees"] == "no"]))
-    both = show[(show["pcr_agrees"] == "yes") & (show["vwap_agrees"] == "yes")]
-    say(group_line("PCR and VWAP agree", both))
+            mv = "?" if pd.isna(r["pcr_move"]) else f"{r['pcr_move']:+.3f}"
+            say(f"  {r['day']} {r['underlying']:<7} {r['breakout']:<5} {r['entry_time']} at {r['entry']:,.1f} -> {r['exit_by']:<9} {r['exit_time']} at {r['exit']:,.1f}: "
+                f"{r['points']:+8.1f} pts ({r['pct']:+.3f}%) | PCR move {mv}: {r['pcr_agrees']:<7} | VWAP: {r['vwap_agrees']}")
+    say("")
+    for line in summary_lines(show, codes, args.pcr_tol):
+        say(line)
     nov = int((show["vwap_agrees"] == "no data").sum())
     if nov:
         say(f"\n{nov} trade(s) had no VWAP file for the day (run python scripts/vwap.py fetch after 15:40, or the launcher's day plan does it).")
-    say("\nWhat this tells you: the filters help only if 'PCR agrees' (and 'PCR and VWAP agree') keep the winners and drop the losers compared with 'Every breakout'. "
-        f"{len(show)} trade(s) is far too few to decide; keep collecting for 4 to 8 weeks before trusting it.")
+    say(f"\nA filter helps only if it keeps the winners and drops the losers compared with 'Every breakout'. {len(show)} trade(s) is far too few to decide; keep collecting for 4 to 8 weeks.")
     out = Path(data) / "reviews"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"intraday_replay_{days[0]:%Y%m%d}_{days[-1]:%Y%m%d}_or{args.or_minutes}.csv"
+    path = out / f"intraday_replay_{days[0]:%Y%m%d}_{days[-1]:%Y%m%d}_or{args.or_minutes}_tol{args.pcr_tol:g}.csv"
     df.to_csv(path, index=False)
     say(f"Saved: {path}")
     return 0
@@ -283,6 +308,7 @@ def main(argv=None, out=None) -> int:
     ap.add_argument("--to", default=None)
     ap.add_argument("--from", dest="from_", default=None)
     ap.add_argument("--or-minutes", type=int, default=OR_DEFAULT)
+    ap.add_argument("--pcr-tol", type=float, default=PCR_TOL_DEFAULT, help="replay: a PCR move smaller than this counts as neutral (default 0.02; 0 switches neutral off)")
     ap.add_argument("--underlyings", default=",".join(IN.DEFAULT_UNDERLYINGS))
     args = ap.parse_args(argv)
     say = (lambda s="": print(s, flush=True)) if out is None else (lambda s="": out(s + "\n"))
@@ -291,8 +317,8 @@ def main(argv=None, out=None) -> int:
             stream.reconfigure(errors="replace")
         except Exception:                                                # noqa: BLE001
             pass
-    if args.days < 1 or args.or_minutes < 3:
-        say("STOP: --days must be at least 1 and --or-minutes at least 3.")
+    if args.days < 1 or args.or_minutes < 3 or args.pcr_tol < 0:
+        say("STOP: --days must be at least 1, --or-minutes at least 3, and --pcr-tol not negative.")
         return 1
     data = Path(args.root) / "data"
     db = data / "bzw.duckdb"
