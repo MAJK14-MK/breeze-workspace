@@ -1,5 +1,5 @@
 """The Watchlist page, Kite-style (Step 37, updated in Step 38 and Step 41).
-STEP 41 (look and handling, nothing about how lists are saved changed):
+STEP 41 (look and handling, nothing about how lists are saved changed; Step 41b: the figures and icons of a row line up on one line):
   * The lists are TABS across the top (one click to switch; a drop-down when there are many), with a  ⋮  menu beside them for New list, Rename, Delete (asks to confirm) and moving the list.
   * ROWS view (the default, like Kite): one line per symbol, coloured green or red, with the change, % change and price always visible on the right. Click a symbol to show it on the right.
     Hover a row (or select it) to get  ↑  ↓  ⤒  ✕  on that row: move it, send it to the top, remove it, in ONE click. The selected symbol stays selected after a move, and after a removal the
@@ -63,6 +63,18 @@ CSS = """<style>
 @media (hover: none) { [class*="st-key-wlrow_"] [class*="st-key-wlact_"] {opacity: 1;} }
 .wl-cell {text-align: right; font-variant-numeric: tabular-nums; font-size: 0.86rem; white-space: nowrap; margin: 0;}
 .wl-cell.dim {opacity: 0.65;}
+/* Step 41b: every part of a row on ONE line of the same height (symbol, change, % change, price, icons) */
+[class*="st-key-wlrow_"] [data-testid="stColumn"] {display: flex; flex-direction: column; justify-content: center;}
+[class*="st-key-wlrow_"] [data-testid="stVerticalBlock"] {gap: 0 !important;}
+[class*="st-key-wlrow_"] [data-testid="stElementContainer"], [class*="st-key-wlrow_"] [data-testid="stMarkdown"],
+[class*="st-key-wlrow_"] [data-testid="stMarkdownContainer"], [class*="st-key-wlrow_"] [data-testid="stButton"] {margin: 0 !important; padding: 0 !important;}
+[class*="st-key-wlrow_"] [data-testid="stMarkdownContainer"] p, [class*="st-key-wlrow_"] button p {margin: 0 !important; line-height: 1.9rem !important;}
+[class*="st-key-wlrow_"] button {height: 1.9rem; min-height: 1.9rem !important;}
+[class*="st-key-wlrow_"] [class*="st-key-wlact_"] button {width: 100%; justify-content: center; font-size: 0.95rem;}
+.wl-vals {display: grid; grid-template-columns: 1fr 1fr 1.2fr; column-gap: 0.6rem; align-items: center; height: 1.9rem; line-height: 1.9rem; margin: 0;}
+.wl-vals > span {text-align: right; font-variant-numeric: tabular-nums; font-size: 0.86rem; white-space: nowrap;}
+.wl-vals > span.dim {opacity: 0.65;}
+.wl-vals > span.px {font-weight: 600;}
 .wl-pos {color: #0a8f3c;} .wl-neg {color: #d92d20;}
 .wl-count {opacity: 0.7; font-size: 0.78rem;}
 </style>"""
@@ -406,6 +418,14 @@ def row_figures(r) -> tuple:
     return close, absch, chg
 
 
+def values_html(close, absch, chg, cls: str) -> str:
+    """Change, % change and price of one row as ONE line with three right-aligned columns of fixed share (Step 41b), so the figures line up from row to row."""
+    a = "–" if absch is None else f"{absch:+,.2f}"
+    p = "–" if chg is None else f"{chg * 100:+.2f}%"
+    c = "–" if close is None else f"{close:,.2f}"
+    return f"<div class='wl-vals'><span class='dim'>{a}</span><span class='{cls}'>{p}</span><span class='px {cls}'>{c}</span></div>"
+
+
 def _row_actions(actions):
     """Row buttons: each first selects its row, then does the move or removal, so the action is on THAT row whatever was selected before."""
     def pick(sym):
@@ -438,22 +458,18 @@ def _rows(u, order, actions):
         cls = "wl-pos" if (chg or 0) > 0 else ("wl-neg" if (chg or 0) < 0 else "")
         rk = row_key(i, sym)
         with st.container(key=f"wlrow_{rk}" + ("_on" if sym == sel else "")):
-            c = st.columns([3.2, 1.3, 1.3, 1.6, 0.55, 0.55, 0.55, 0.55], vertical_alignment="center")
+            c = st.columns([3.0, 4.2, 0.55, 0.55, 0.55, 0.55], vertical_alignment="center")
             with c[0]:
                 st.button(f":{colour}[{sym}]", key=f"wlpick_{rk}", type="tertiary", on_click=pick, args=(sym,), help="Show it on the right")
             with c[1]:
-                st.markdown(f"<p class='wl-cell dim'>{'–' if absch is None else f'{absch:+,.2f}'}</p>", unsafe_allow_html=True)
+                st.markdown(values_html(close, absch, chg, cls), unsafe_allow_html=True)
             with c[2]:
-                st.markdown(f"<p class='wl-cell {cls}'>{'–' if chg is None else f'{chg * 100:+.2f}%'}</p>", unsafe_allow_html=True)
-            with c[3]:
-                st.markdown(f"<p class='wl-cell {cls}'><b>{'–' if close is None else f'{close:,.2f}'}</b></p>", unsafe_allow_html=True)
-            with c[4]:
                 st.button("↑", key=f"wlact_up_{rk}", type="tertiary", on_click=run, args=("up", sym, order), disabled=i == 0, help="Move up")
-            with c[5]:
+            with c[3]:
                 st.button("↓", key=f"wlact_dn_{rk}", type="tertiary", on_click=run, args=("down", sym, order), disabled=i == n - 1, help="Move down")
-            with c[6]:
+            with c[4]:
                 st.button("⤒", key=f"wlact_top_{rk}", type="tertiary", on_click=run, args=("to_top", sym, order), disabled=i == 0, help="Move to the top")
-            with c[7]:
+            with c[5]:
                 st.button("✕", key=f"wlact_rm_{rk}", type="tertiary", on_click=run, args=("remove", sym, order), help=f"Remove {sym}")
 
 

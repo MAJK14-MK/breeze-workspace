@@ -5,6 +5,7 @@ Change password opens in a centred WINDOW (a dialog) instead of a drop-down, so 
   * 'Suggest a memorable one' three random passphrases of 4 to 6 words (workspace/passwords.py) are shown in plain text, you pick one and TYPE IT to confirm.
   * The current password is always asked for. A wrong one counts against the same lock as the sign-in form. The change is written atomically, read back and logged (never the password).
 OTHER SESSIONS (unchanged from Step 38): after a password change every OTHER open session is signed out on its next click; the session that made the change keeps going.
+Step 41b: the bar sits a little further left, so Streamlit's own 'Running' / 'Connecting' sign (top right) never covers Sign out.
 main.py is unchanged: it still calls  account.top_row(ui). If the menu-bar placement or the window ever fails, the old one-line row is drawn instead, and Sign out always works.
 """
 from __future__ import annotations
@@ -20,7 +21,7 @@ WORD_CHOICES = [4, 5, 6]
 SESSION_ENDED = "Your password was changed: please sign in again."
 BAR_KEY = "bzw_acctbar"
 BAR_CSS = """<style>
-.st-key-bzw_acctbar {position: fixed; top: 0.45rem; right: 3.4rem; z-index: 1000002; width: auto !important; max-width: 22rem; background: transparent;}
+.st-key-bzw_acctbar {position: fixed; top: 0.45rem; right: 11rem; z-index: 1000002; width: auto !important; max-width: 22rem; background: transparent;}
 .st-key-bzw_acctbar [data-testid="stHorizontalBlock"] {gap: 0.35rem; flex-wrap: nowrap; align-items: center;}
 .st-key-bzw_acctbar [data-testid="stColumn"] {width: auto !important; flex: 0 0 auto !important; min-width: 0 !important;}
 .st-key-bzw_acctbar button {min-height: 2rem; padding: 0.1rem 0.75rem; border-radius: 1rem; white-space: nowrap;}
