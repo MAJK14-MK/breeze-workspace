@@ -1,12 +1,11 @@
 """The workspace's look (Step 36, refined in Step 41): a compact theme and a grouped top menu. Two small, independent pieces; neither changes what any page shows or calculates.
-  apply_compact()     injects one stylesheet: smaller base text, tighter spacing, a slimmer gap under the top menu, a clean header line with a red accent on the open menu item, bordered metric cards,
+  apply_compact()     injects one stylesheet: smaller base text, tighter spacing, a slimmer gap under the top menu, a clean header line with a red accent on the selected tab, bordered metric cards,
                       compact buttons, tabs, alerts and captions, aligned digits in tables, the 'Deploy' button and the footer removed. Page content is never hidden.
                       Switch it off with the environment variable BZW_COMPACT=0 (in the terminal before starting the workspace: set BZW_COMPACT=0).
   navigation(st, pages)   the top menu with the pages GROUPED into drop-downs, in the order you work through a day:
                       Markets (Watchlist, Screener, Stock 360) | F&O (Overview, Move, Swing check, Strategy Desk) | Intraday (Intraday OI, Stops & VWAP) | Research (Signal Lab, Signal Lab F&O, Evidence) | System (Data Health).
                       If your Streamlit does not support groups it quietly falls back to the plain row. A page whose title is not in the list goes to 'More', so a page added later is never lost.
-Step 41 changes from Step 36: the menu sections (Strategy Desk moved to F&O, Evidence to Research, 'Market' renamed 'Markets'), less space under the menu, the header line and accent. The functions and
-their arguments are unchanged, so workspace/main.py needs no change.
+The functions and their arguments are the same as in Step 36, so workspace/main.py needs no change.
 """
 from __future__ import annotations
 
@@ -19,7 +18,7 @@ SECTIONS = (("Markets", ("Watchlist", "Screener", "Stock 360")),
             ("System", ("Data Health",)))
 MIN_PAGES_TO_GROUP = 7
 EDGE = "rgba(128, 128, 128, 0.22)"
-ACCENT = "#e5483f"            # the red of the open menu item and focused inputs
+ACCENT = "#e5483f"
 CSS = f"""
 html {{ font-size: 14px; }}
 [data-testid="stHeader"] {{ border-bottom: 1px solid {EDGE}; }}
@@ -43,8 +42,7 @@ hr {{ margin: 0.5rem 0; }}
 button[role="tab"] {{ padding: 0.3rem 0.85rem; }}
 button[role="tab"][aria-selected="true"] {{ color: {ACCENT}; }}
 [data-baseweb="tab-highlight"] {{ background-color: {ACCENT}; }}
-[data-baseweb="input"]:focus-within, [data-baseweb="select"] > div:focus-within {{ border-color: {ACCENT}; }}
-[data-testid="stHeader"] a[aria-current="page"], [data-testid="stHeader"] [aria-selected="true"] {{ color: {ACCENT}; }}
+[data-baseweb="input"]:focus-within {{ border-color: {ACCENT}; }}
 [data-testid="stAppDeployButton"] {{ display: none; }}
 footer {{ visibility: hidden; height: 0; }}
 [data-testid="stElementContainer"]:has(> [data-testid="stMarkdown"] style) {{ display: none; }}
@@ -68,8 +66,7 @@ def apply_compact() -> bool:
 
 
 def group_pages(pages) -> object:
-    """The pages as {section: [pages]} in the order of SECTIONS (a page keeps the order it has inside its section; unknown titles go last under 'More'; empty sections are left out), or the plain list when there
-    are too few pages to be worth grouping (or no page has a known title)."""
+    """The pages as {section: [pages]} in the order of SECTIONS; unknown titles go last under 'More'; empty sections are left out. The plain list when there are too few pages to group."""
     pages = list(pages)
     if len(pages) < MIN_PAGES_TO_GROUP:
         return pages
@@ -96,6 +93,6 @@ def navigation(st, pages, position: str = "top"):
     if isinstance(grouped, dict):
         try:
             return st.navigation(grouped, position=position)
-        except Exception:                                            # noqa: BLE001 - an older Streamlit without groups in the top menu: use the plain row
+        except Exception:                                            # noqa: BLE001
             pass
     return st.navigation(list(pages), position=position)

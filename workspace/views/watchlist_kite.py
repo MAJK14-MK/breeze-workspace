@@ -1,4 +1,11 @@
-"""The Watchlist page, Kite-style (Step 37, updated in Step 38). Same data, same lists, same session keys as the original page (kept untouched as watchlist_classic.py); the layout is rearranged.
+"""The Watchlist page, Kite-style (Step 37, updated in Step 38 and Step 41).
+STEP 41 (look and handling, nothing about how lists are saved changed):
+  * The lists are TABS across the top (one click to switch; a drop-down when there are many), with a  ⋮  menu beside them for New list, Rename, Delete (asks to confirm) and moving the list.
+  * ROWS view (the default, like Kite): one line per symbol, coloured green or red, with the change, % change and price always visible on the right. Click a symbol to show it on the right.
+    Hover a row (or select it) to get  ↑  ↓  ⤒  ✕  on that row: move it, send it to the top, remove it, in ONE click. The selected symbol stays selected after a move, and after a removal the
+    next one is selected. The list scrolls inside its own panel. TABLE view is the Step 38 table (Overview / Swing / Positional / F&O columns), unchanged.
+  * The  ⚙  menu keeps the bulk tools: add several, remove several, sort A to Z, layout, panel height, restore an earlier version.
+ Same data, same lists, same session keys as the original page (kept untouched as watchlist_classic.py); the layout is rearranged.
 
   LEFT   one control line (List | View | Edit), a search box that adds a symbol the moment you pick it, the table (click a row to select it), and a line with the count, ▲ ▼ (move the selected symbol up or
          down) and  ✕ Remove <symbol>.
@@ -19,6 +26,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 
 import pandas as pd
 import streamlit as st
@@ -27,6 +35,8 @@ from core import watchlist_guard as guard
 from workspace import charts, nav, tables, ui, watchlist_store as store
 
 LAYOUTS = ["Split", "Wide", "Table"]
+MODES = ["Rows", "Table"]
+MAX_TABS = 6
 DEFAULT_OVERLAYS = ["EMA 20", "EMA 50", "EMA 200"]
 PANEL_HEIGHTS = {"Compact": 440, "Standard": 560, "Tall": 700}
 DEFAULT_PANEL = "Standard"
@@ -41,6 +51,20 @@ CSS = """<style>
 .wl-flat {opacity:0.75; background:rgba(128,128,128,0.15);}
 .wl-date {opacity:0.65; font-size:0.76rem;}
 [class*="st-key-wl_scroll"] {max-height: calc(100vh - 17rem);}
+[class*="st-key-wlrow_"] {border-bottom: 1px solid rgba(128,128,128,0.16); padding: 0.05rem 0.2rem; border-radius: 0.3rem;}
+[class*="st-key-wlrow_"]:hover {background: rgba(128,128,128,0.07);}
+[class*="st-key-wlrow_"][class*="_on"] {background: rgba(229,72,63,0.08); border-left: 3px solid #e5483f;}
+[class*="st-key-wlrow_"] [data-testid="stHorizontalBlock"] {gap: 0.25rem; align-items: center; flex-wrap: nowrap;}
+[class*="st-key-wlrow_"] [data-testid="stColumn"] {min-width: 0 !important;}
+[class*="st-key-wlrow_"] button {min-height: 1.7rem !important; padding: 0 0.35rem !important;}
+[class*="st-key-wlrow_"] [class*="st-key-wlpick_"] button {justify-content: flex-start; font-weight: 600; width: 100%;}
+[class*="st-key-wlrow_"] [class*="st-key-wlact_"] {opacity: 0; transition: opacity 0.12s;}
+[class*="st-key-wlrow_"]:hover [class*="st-key-wlact_"], [class*="st-key-wlrow_"][class*="_on"] [class*="st-key-wlact_"] {opacity: 1;}
+@media (hover: none) { [class*="st-key-wlrow_"] [class*="st-key-wlact_"] {opacity: 1;} }
+.wl-cell {text-align: right; font-variant-numeric: tabular-nums; font-size: 0.86rem; white-space: nowrap; margin: 0;}
+.wl-cell.dim {opacity: 0.65;}
+.wl-pos {color: #0a8f3c;} .wl-neg {color: #d92d20;}
+.wl-count {opacity: 0.7; font-size: 0.78rem;}
 </style>"""
 
 
@@ -305,29 +329,16 @@ def make_actions(path, valid) -> dict:
 
 def _editor(path, wl, symbols, actions):
     """The Edit menu. No columns inside it (the workspace already nests two levels of columns around it)."""
-    with st.popover("✎ Edit", **_stretch(st.popover)):
+    with st.popover("⚙", help="Add or remove several symbols, sort, layout, restore an earlier version", **_stretch(st.popover)):
         st.caption(f"List: {wl.active} · saved in {path}")
         st.text_input("Add several symbols", key="wl_add", placeholder="RELIANCE, TCS, SBIN")
         st.button("Add", key="wl_add_btn", on_click=actions["add"])
         st.multiselect("Remove symbols", options=symbols, key="wl_remove")
         st.button("Remove selected", key="wl_remove_btn", on_click=actions["remove"])
         st.divider()
-        st.text_input("Rename this list", key="wl_rename", placeholder=wl.active)
-        st.button("Rename", key="wl_rename_btn", on_click=actions["rename"])
-        st.text_input("New list", key="wl_new", placeholder="Banks")
-        st.button("Create list", key="wl_create_btn", on_click=actions["create"])
-        if st.session_state.get("wl_confirm_delete") == wl.active:
-            st.warning(f"Delete the list '{wl.active}' and all its symbols? An earlier version stays in the saved versions below.")
-            st.button("Yes, delete it", key="wl_delete_yes", on_click=actions["delete_do"])
-            st.button("Cancel", key="wl_delete_no", on_click=actions["delete_cancel"])
-        else:
-            st.button("Delete this list…", key="wl_delete_btn", on_click=actions["delete_ask"], disabled=len(wl.lists) <= 1)
-        st.divider()
         st.caption("Order (the selected symbol is the one shown on the right)")
         st.button("Move the selected symbol to the top", key="wl_to_top", on_click=actions["to_top"], disabled=len(symbols) < 2)
         st.button("Sort this list A to Z", key="wl_sort", on_click=actions["sort"], disabled=len(symbols) < 2)
-        st.button("Move this list earlier", key="wl_list_earlier", on_click=actions["list_earlier"], disabled=len(wl.lists) < 2 or list(wl.lists)[0] == wl.active)
-        st.button("Move this list later", key="wl_list_later", on_click=actions["list_later"], disabled=len(wl.lists) < 2 or list(wl.lists)[-1] == wl.active)
         st.divider()
         st.segmented_control("Layout", LAYOUTS, default="Split", key="wl_layout")
         st.segmented_control("Detail panel height", list(PANEL_HEIGHTS), default=DEFAULT_PANEL, key="wl_panel")
@@ -338,6 +349,112 @@ def _editor(path, wl, symbols, actions):
             st.button("Restore it", key="wl_restore_btn", on_click=actions["restore"], disabled=not st.session_state.get("wl_restore_pick"))
         else:
             st.caption("No earlier versions yet: one is saved before every change.")
+
+
+# ================================================================ Step 41: the list tabs, the list menu and the Kite rows
+def _list_switcher(names):
+    """One click to switch lists: tabs (a segmented control) for up to MAX_TABS lists, a drop-down beyond that."""
+    if len(names) <= MAX_TABS and hasattr(st, "segmented_control"):
+        st.segmented_control("List", names, key="wl_list", label_visibility="collapsed")
+    else:
+        st.selectbox("List", names, key="wl_list", label_visibility="collapsed")
+
+
+def _list_menu(wl, actions):
+    """⋮ beside the list tabs: New list, Rename, Delete (asks first), move the list earlier or later."""
+    with st.popover("⋮", help="New list, rename, delete, reorder lists"):
+        st.markdown(f"**{html.escape(wl.active)}** · {len(wl.symbols())} symbol(s)")
+        st.text_input("New list", key="wl_new", placeholder="Name of the new list")
+        st.button("＋ Create list", key="wl_create_btn", on_click=actions["create"], **_stretch(st.button))
+        st.divider()
+        st.text_input("Rename this list", key="wl_rename", placeholder=wl.active)
+        st.button("✎ Rename", key="wl_rename_btn", on_click=actions["rename"], **_stretch(st.button))
+        st.divider()
+        c = st.columns(2)
+        with c[0]:
+            st.button("◀ Earlier", key="wl_list_earlier", on_click=actions["list_earlier"], disabled=len(wl.lists) < 2 or list(wl.lists)[0] == wl.active, **_stretch(st.button))
+        with c[1]:
+            st.button("Later ▶", key="wl_list_later", on_click=actions["list_later"], disabled=len(wl.lists) < 2 or list(wl.lists)[-1] == wl.active, **_stretch(st.button))
+        if st.session_state.get("wl_confirm_delete") == wl.active:
+            st.warning(f"Delete '{wl.active}' and its symbols? It stays in the saved versions (⚙ → Restore).")
+            st.button("Yes, delete it", key="wl_delete_yes", on_click=actions["delete_do"], type="primary", **_stretch(st.button))
+            st.button("Cancel", key="wl_delete_no", on_click=actions["delete_cancel"], **_stretch(st.button))
+        else:
+            st.button("🗑 Delete this list…", key="wl_delete_btn", on_click=actions["delete_ask"], disabled=len(wl.lists) <= 1, **_stretch(st.button))
+
+
+def _list_box():
+    """The rows scroll inside their own panel (as in Kite), so a long list never pushes the page down."""
+    h = max(PANEL_HEIGHTS.get(st.session_state.get("wl_panel") or DEFAULT_PANEL, 560), 360)
+    try:
+        return st.container(height=h, key="wl_rowsbox", border=False)
+    except TypeError:
+        return st.container()
+
+
+def row_key(i: int, sym: str) -> str:
+    """A widget-key-safe, unique id for row i (symbols like M&M contain characters a CSS class can not)."""
+    return f"{i}_" + re.sub(r"[^A-Za-z0-9]", "_", str(sym))
+
+
+def row_figures(r) -> tuple:
+    """(price, absolute change, fractional change) of a universe row; None where unknown. The absolute change is worked out from the close and the 1-day change."""
+    close, chg = _num(r.get("close")), _num(r.get("chg_1d"))
+    absch = None
+    if close is not None and chg is not None and chg > -1:
+        absch = close - close / (1 + chg)
+    return close, absch, chg
+
+
+def _row_actions(actions):
+    """Row buttons: each first selects its row, then does the move or removal, so the action is on THAT row whatever was selected before."""
+    def pick(sym):
+        st.session_state["wl_symbol"] = sym
+
+    def run(kind, sym, order):
+        st.session_state["wl_symbol"] = sym
+        if kind == "remove":
+            i = order.index(sym) if sym in order else -1
+            rest = [s for s in order if s != sym]
+            actions["remove_selected"]()
+            if rest:
+                st.session_state["wl_symbol"] = rest[min(max(i, 0), len(rest) - 1)]
+        else:
+            actions[kind]()
+            st.session_state["wl_symbol"] = sym                        # the moved symbol stays selected
+    return pick, run
+
+
+def _rows(u, order, actions):
+    """The Kite-style list: one line per symbol, actions on the row."""
+    pick, run = _row_actions(actions)
+    by = u.set_index("symbol")
+    sel = st.session_state.get("wl_symbol")
+    n = len(order)
+    for i, sym in enumerate(order):
+        r = by.loc[sym] if sym in by.index else {}
+        close, absch, chg = row_figures(r if isinstance(r, dict) else r.to_dict())
+        colour = "green" if (chg or 0) > 0 else ("red" if (chg or 0) < 0 else "gray")
+        cls = "wl-pos" if (chg or 0) > 0 else ("wl-neg" if (chg or 0) < 0 else "")
+        rk = row_key(i, sym)
+        with st.container(key=f"wlrow_{rk}" + ("_on" if sym == sel else "")):
+            c = st.columns([3.2, 1.3, 1.3, 1.6, 0.55, 0.55, 0.55, 0.55], vertical_alignment="center")
+            with c[0]:
+                st.button(f":{colour}[{sym}]", key=f"wlpick_{rk}", type="tertiary", on_click=pick, args=(sym,), help="Show it on the right")
+            with c[1]:
+                st.markdown(f"<p class='wl-cell dim'>{'–' if absch is None else f'{absch:+,.2f}'}</p>", unsafe_allow_html=True)
+            with c[2]:
+                st.markdown(f"<p class='wl-cell {cls}'>{'–' if chg is None else f'{chg * 100:+.2f}%'}</p>", unsafe_allow_html=True)
+            with c[3]:
+                st.markdown(f"<p class='wl-cell {cls}'><b>{'–' if close is None else f'{close:,.2f}'}</b></p>", unsafe_allow_html=True)
+            with c[4]:
+                st.button("↑", key=f"wlact_up_{rk}", type="tertiary", on_click=run, args=("up", sym, order), disabled=i == 0, help="Move up")
+            with c[5]:
+                st.button("↓", key=f"wlact_dn_{rk}", type="tertiary", on_click=run, args=("down", sym, order), disabled=i == n - 1, help="Move down")
+            with c[6]:
+                st.button("⤒", key=f"wlact_top_{rk}", type="tertiary", on_click=run, args=("to_top", sym, order), disabled=i == 0, help="Move to the top")
+            with c[7]:
+                st.button("✕", key=f"wlact_rm_{rk}", type="tertiary", on_click=run, args=("remove", sym, order), help=f"Remove {sym}")
 
 
 # ================================================================ the right-hand side
@@ -454,20 +571,37 @@ def render():
         left, right = st.columns([5, 7] if layout == "Split" else [8, 6], gap="medium")
     has_rows = False
     with left:
-        top = st.columns([2.1, 3.7, 1.4] if layout != "Table" else [2.2, 4.5, 1.3, 4])
+        top = st.columns([6.2, 0.7, 0.7], vertical_alignment="center")
         with top[0]:
-            st.selectbox("List", names, key="wl_list", label_visibility="collapsed")
+            _list_switcher(names)
         with top[1]:
-            table_view = st.segmented_control("View", list(tables.VIEWS), default="Overview", key="wl_view", label_visibility="collapsed") or "Overview"
+            _list_menu(wl, actions)
         with top[2]:
             _editor(path, wl, symbols, actions)
+        mode = st.session_state.get("wl_mode") or "Rows"
+        table_view = st.session_state.get("wl_view") or "Overview"
         st.selectbox("Add a symbol", sorted(valid - set(symbols)), index=None, key="wl_quick_add", placeholder="＋  Search a symbol to add (type to search)",
                      label_visibility="collapsed", on_change=actions["quick_add"])
-        table = tables.build_table(u, symbols, table_view)
-        if table.empty or not order:
+        table = tables.build_table(u, symbols, table_view) if mode == "Table" else None
+        if not order or (table is not None and table.empty):
             st.info("This list is empty. Search a symbol above to add the first one.")
+        elif mode == "Rows":
+            has_rows = True
+            h1, h2 = st.columns([3, 2], vertical_alignment="center")
+            with h1:
+                st.markdown(f"<span class='wl-count'>{len(order)} / {store.MAX_SYMBOLS} · click a name to open it · hover a row for ↑ ↓ ⤒ ✕</span>", unsafe_allow_html=True)
+            with h2:
+                st.segmented_control("Mode", MODES, default="Rows", key="wl_mode", label_visibility="collapsed")
+            with _list_box():
+                _rows(u, order, actions)
         else:
             has_rows = True
+            h1, h2 = st.columns([3, 2], vertical_alignment="center")
+            with h1:
+                table_view = st.segmented_control("View", list(tables.VIEWS), default="Overview", key="wl_view", label_visibility="collapsed") or "Overview"
+            with h2:
+                st.segmented_control("Mode", MODES, default="Rows", key="wl_mode", label_visibility="collapsed")
+            table = tables.build_table(u, symbols, table_view)
             cfg = {h: st.column_config.NumberColumn(h, format=f) for h, f in tables.column_formats(table_view).items()}
             cfg["Symbol"] = st.column_config.TextColumn("Symbol", width="small")
             st.dataframe(tables.style_table(table), hide_index=True, height=min(36 * len(table) + 40, 640), column_config=cfg, on_select=_on_table_select,

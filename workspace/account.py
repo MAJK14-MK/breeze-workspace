@@ -1,18 +1,11 @@
-"""The account row at the top of every page (Step 38): the 'Prices to ...' line, an Account menu with CHANGE PASSWORD, and Sign out, all on ONE line instead of two (that frees a row of space above the pages).
-
-main.py calls  account.top_row(ui)  in place of the two lines  auth.sign_out_button()  and  ui.render_header(ui.load_snapshot()) . It does nothing new for a workspace that has no password (it just draws the
-'Prices to ...' line, as before).
-
-THE ACCOUNT MENU (only when a password is in use and it comes from the login file):
-  * 'Choose my own' - type a new password twice; or 'Suggest a memorable one' - three random passphrases of 4 to 6 words (workspace/passwords.py) are shown IN PLAIN TEXT, you pick one and TYPE IT to confirm
-    (so you have read it before it replaces your password).
-  * It always asks for the CURRENT password. A wrong one counts against the same lock as the sign-in form (5 free, then 30 seconds and doubling), and while locked even the right one is not accepted.
-  * The change is written atomically, read back, and logged (never the password) in data/auth/signins.log.
-
-OTHER SESSIONS. Each signed-in session remembers a fingerprint of the password hash it signed in with. After a password change, every OTHER open session (another tab, your phone) finds that its fingerprint no
-longer matches and is signed out on its next click; the session that made the change keeps going. A session that signed in before this step simply gets its fingerprint the first time it passes through here.
-
-If the account menu itself ever fails, the page, the 'Prices to ...' line and Sign out still work.
+"""The account controls of every page (Step 38, redesigned in Step 41).
+STEP 41: 'Account' and 'Sign out' sit ON THE MENU BAR, at the top right next to the menu, instead of on a row of their own. The 'Prices to ...' line stays at the top of the page, so a whole row is freed.
+Change password opens in a centred WINDOW (a dialog) instead of a drop-down, so nothing on the page moves while you type, and the window closes after a successful change.
+  * 'Choose my own'           type the new password twice; a strength bar and the reasons it is too weak are shown as soon as you leave the field.
+  * 'Suggest a memorable one' three random passphrases of 4 to 6 words (workspace/passwords.py) are shown in plain text, you pick one and TYPE IT to confirm.
+  * The current password is always asked for. A wrong one counts against the same lock as the sign-in form. The change is written atomically, read back and logged (never the password).
+OTHER SESSIONS (unchanged from Step 38): after a password change every OTHER open session is signed out on its next click; the session that made the change keeps going.
+main.py is unchanged: it still calls  account.top_row(ui). If the menu-bar placement or the window ever fails, the old one-line row is drawn instead, and Sign out always works.
 """
 from __future__ import annotations
 
@@ -25,11 +18,20 @@ K = "acct_"
 MODES = ["Choose my own", "Suggest a memorable one"]
 WORD_CHOICES = [4, 5, 6]
 SESSION_ENDED = "Your password was changed: please sign in again."
+BAR_KEY = "bzw_acctbar"
+BAR_CSS = """<style>
+.st-key-bzw_acctbar {position: fixed; top: 0.45rem; right: 3.4rem; z-index: 1000002; width: auto !important; max-width: 22rem; background: transparent;}
+.st-key-bzw_acctbar [data-testid="stHorizontalBlock"] {gap: 0.35rem; flex-wrap: nowrap; align-items: center;}
+.st-key-bzw_acctbar [data-testid="stColumn"] {width: auto !important; flex: 0 0 auto !important; min-width: 0 !important;}
+.st-key-bzw_acctbar button {min-height: 2rem; padding: 0.1rem 0.75rem; border-radius: 1rem; white-space: nowrap;}
+.bzw-strength {height: 6px; border-radius: 3px; background: rgba(128,128,128,0.2); overflow: hidden; margin: 0.2rem 0 0.1rem 0;}
+.bzw-strength > div {height: 100%; border-radius: 3px;}
+</style>"""
 
 
 # ================================================================ sessions
 def enforce_session() -> None:
-    """Sign this session out if the password was changed after it signed in (see the module text). Does nothing without a login in use."""
+    """Sign this session out if the password was changed after it signed in. Does nothing without a login in use."""
     sess = st.session_state.get(auth.SESSION_KEY)
     if not isinstance(sess, dict):
         return
@@ -48,10 +50,9 @@ def enforce_session() -> None:
 
 # ================================================================ the change-password form
 def _candidates(words: int) -> list:
-    """The three suggestions for `words` words, made once and kept until the user asks for others or changes the number of words."""
     cur = st.session_state.get(K + "cands")
     if not cur or cur.get("words") != words:
-        st.session_state.pop(K + "pick", None)                       # an old choice is not one of the new options
+        st.session_state.pop(K + "pick", None)
         st.session_state[K + "cands"] = {"words": words, "list": passwords.suggest(3, words)}
     return st.session_state[K + "cands"]["list"]
 
@@ -67,10 +68,30 @@ def _submit(current, new, confirm) -> passwords.Outcome:
     if out.ok:
         sess = st.session_state.get(auth.SESSION_KEY)
         if isinstance(sess, dict):
-            sess["fp"] = passwords.fingerprint(auth.settings().password_hash)          # this session carries on; every other one is signed out
-        st.session_state.pop(K + "cands", None)
-        st.session_state.pop(K + "pick", None)
+            sess["fp"] = passwords.fingerprint(auth.settings().password_hash)
+        for k in ("cands", "pick", "cur", "new", "new2", "typed"):
+            st.session_state.pop(K + k, None)
     return out
+
+
+def strength(pw: str) -> tuple:
+    """(score 0-4, label, colour, problems) for the strength bar. The problems are authcore's own rules, so the bar can never call a password good that the change would refuse."""
+    problems = core.check_strength(pw) if pw else []
+    if not pw:
+        return 0, "", "#999999", []
+    if problems:
+        return 1, "Too weak", "#d92d20", problems
+    n = len(pw)
+    score = 2 if n < 16 else (3 if n < 22 else 4)
+    return score, {2: "Fair", 3: "Good", 4: "Strong"}[score], {2: "#e0a000", 3: "#3a9d5d", 4: "#0a8f3c"}[score], []
+
+
+def _strength_bar(pw: str):
+    score, label, colour, problems = strength(pw)
+    if not pw:
+        return
+    st.markdown(f"<div class='bzw-strength'><div style='width:{score * 25}%;background:{colour}'></div></div>", unsafe_allow_html=True)
+    st.caption(label + (": " + "; ".join(problems) if problems else ""))
 
 
 def _change_form(cfg) -> None:
@@ -78,63 +99,99 @@ def _change_form(cfg) -> None:
     if not ok:
         st.info(why)
         return
-    mode = st.segmented_control("How to choose the new password", MODES, default=MODES[0], key=K + "mode", label_visibility="collapsed") or MODES[0]
+    mode = st.segmented_control("How", MODES, default=MODES[0], key=K + "mode", label_visibility="collapsed") or MODES[0]
     suggest = mode == MODES[1]
-    chosen = ""
+    current = st.text_input("Current password", type="password", key=K + "cur", autocomplete="current-password")
     if suggest:
         words = st.segmented_control("Words", WORD_CHOICES, default=4, key=K + "words", format_func=lambda n: f"{n} words") or 4
-        cands = _candidates(words)
-        chosen = st.radio("Pick one", cands, key=K + "pick", label_visibility="collapsed")
-        st.caption(passwords.entropy_text(words) + ". Write it down or learn it, then type it below to confirm.")
-        st.button("Other suggestions", key=K + "more", on_click=_more)
-    with st.form(K + "form", clear_on_submit=True):
-        current = st.text_input("Current password", type="password", key=K + "cur", autocomplete="current-password")
-        if suggest:
-            typed = st.text_input("Type the passphrase to confirm", key=K + "typed", autocomplete="off")
-            new, confirm = chosen, typed.strip()
-        else:
-            new = st.text_input("New password", type="password", key=K + "new", autocomplete="new-password")
-            confirm = st.text_input("Repeat the new password", type="password", key=K + "new2", autocomplete="new-password")
-        go = st.form_submit_button("Change password")
-    if not suggest:
-        st.caption(f"At least {core.MIN_PASSWORD_CHARS} characters. Several unrelated words are easy to remember and hard to guess.")
-    if go:
-        out = _submit(current, new, confirm)
-        (st.success if out.ok else st.error)(out.message)
+        chosen = st.radio("Pick one", _candidates(words), key=K + "pick", label_visibility="collapsed")
+        st.caption(passwords.entropy_text(words) + ". Write it down or learn it, then type it below.")
+        st.button("↻ Other suggestions", key=K + "more", on_click=_more, type="tertiary")
+        typed = st.text_input("Type the passphrase to confirm", key=K + "typed", autocomplete="off")
+        new, confirm = chosen, (typed or "").strip()
+    else:
+        new = st.text_input("New password", type="password", key=K + "new", autocomplete="new-password",
+                            help=f"At least {core.MIN_PASSWORD_CHARS} characters. Several unrelated words are easy to remember and hard to guess.")
+        _strength_bar(new or "")
+        confirm = st.text_input("Repeat the new password", type="password", key=K + "new2", autocomplete="new-password")
+        if confirm and new and confirm != new:
+            st.caption(":red[The two new passwords are not the same.]")
+    if st.button("Change password", key=K + "go", type="primary", **ui.stretch(st.button)):
+        out = _submit(current or "", new or "", confirm or "")
         if out.ok:
-            st.toast("Password changed.")
+            st.session_state[K + "done"] = out.message
+            st.rerun()
+        st.error(out.message)
+
+
+def _dialog_body():
+    cfg = auth.settings()
+    st.caption(f"Signed in. The session ends after {cfg.idle_minutes} minutes without activity, or {cfg.max_hours} hours after you signed in.")
+    _change_form(cfg)
+
+
+_DIALOG = None
+if hasattr(st, "dialog"):
+    _DIALOG = st.dialog("Change password", width="small")(_dialog_body)
 
 
 def account_menu() -> None:
-    cfg = auth.settings()
-    with st.popover("Account", **ui.stretch(st.popover)):
-        st.caption(f"Signed in. This session ends after {cfg.idle_minutes} minutes without activity, or {cfg.max_hours} hours after you signed in.")
-        st.markdown("**Change password**")
-        _change_form(cfg)
+    """The Account menu: who is signed in and 'Change password…' (a centred window). Falls back to the Step 38 drop-down when this Streamlit has no dialogs."""
+    done = st.session_state.pop(K + "done", None)
+    if done:
+        st.toast("Password changed. " + done)
+    with st.popover("👤 Account"):
+        cfg = auth.settings()
+        st.caption(f"Signed in · session ends after {cfg.idle_minutes} min idle or {cfg.max_hours} h")
+        if _DIALOG is not None:
+            if st.button("🔑 Change password…", key=K + "open", type="tertiary"):
+                _DIALOG()
+        else:
+            st.markdown("**Change password**")
+            _change_form(cfg)
 
 
 # ================================================================ the row
 def _columns(spec):
     try:
         return st.columns(spec, vertical_alignment="center")
-    except TypeError:                                                # an older Streamlit without vertical_alignment
+    except TypeError:
         return st.columns(spec)
 
 
-def top_row(ui_mod=None) -> None:
-    """The one-line header of every page. `ui_mod` is the workspace's ui module (it draws the 'Prices to ...' line)."""
-    ui_mod = ui_mod or ui
-    enforce_session()
-    if auth.SESSION_KEY not in st.session_state:
-        ui_mod.render_header(ui_mod.load_snapshot())
-        return
+def _old_row(ui_mod):
     cols = _columns([7.4, 1.5, 1.2])
     with cols[0]:
         ui_mod.render_header(ui_mod.load_snapshot())
     with cols[1]:
         try:
             account_menu()
-        except Exception:                                            # noqa: BLE001 - st.stop and st.rerun are not Exceptions and pass through; a bug here must never take the page or Sign out with it
+        except Exception:                                            # noqa: BLE001
             st.caption("Account menu unavailable.")
     with cols[2]:
         auth.sign_out_button()
+
+
+def top_row(ui_mod=None) -> None:
+    """The 'Prices to ...' line at the top of the page, and Account + Sign out on the menu bar (top right)."""
+    ui_mod = ui_mod or ui
+    enforce_session()
+    if auth.SESSION_KEY not in st.session_state:
+        ui_mod.render_header(ui_mod.load_snapshot())
+        return
+    try:
+        bar = st.container(key=BAR_KEY)
+    except TypeError:                                                # an older Streamlit without keyed containers: the Step 38 row
+        _old_row(ui_mod)
+        return
+    st.markdown(BAR_CSS, unsafe_allow_html=True)
+    with bar:
+        c1, c2 = _columns([1, 1])
+        with c1:
+            try:
+                account_menu()
+            except Exception:                                        # noqa: BLE001 - st.stop and st.rerun pass through; a bug here must never take Sign out with it
+                st.caption("Account unavailable")
+        with c2:
+            auth.sign_out_button()
+    ui_mod.render_header(ui_mod.load_snapshot())

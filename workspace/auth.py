@@ -76,20 +76,39 @@ def _blocked(message: str):
     st.stop()
 
 
+LOGIN_CSS = """<style>
+.st-key-bzw_login_card {max-width: 380px; margin: 9vh auto 0 auto; padding: 1.6rem 1.6rem 1.1rem 1.6rem; border: 1px solid rgba(128,128,128,0.25); border-radius: 0.9rem;
+                        box-shadow: 0 6px 24px rgba(0,0,0,0.08);}
+.st-key-bzw_login_card h3 {margin: 0 0 0.1rem 0; font-size: 1.25rem;}
+.st-key-bzw_login_card [data-testid="stFormSubmitButton"] button {width: 100%; min-height: 2.4rem; border-radius: 0.5rem;}
+.st-key-bzw_login_card [data-testid="stForm"] {border: none; padding: 0;}
+</style>"""
+
+
+def _card():
+    """The sign-in card: a keyed container (styled as a centred card); a plain centre column on a Streamlit without keyed containers."""
+    try:
+        return st.container(key="bzw_login_card")
+    except TypeError:
+        return st.columns([1, 1.4, 1])[1]
+
+
 def _login_form(cfg: core.Settings, ip: str):
+    """Step 41: the same checks as before (throttle, verify, audit, session), drawn as a centred card with the eye icon to show the password and a full-width Sign in button."""
     log = audit()
-    left, mid, right = st.columns([1, 1.4, 1])
-    with mid:
-        st.title("Breeze Workspace")
+    st.markdown(LOGIN_CSS, unsafe_allow_html=True)
+    with _card():
+        st.markdown("### 📈 Breeze Workspace")
+        st.caption("Sign in to continue")
         notice = st.session_state.pop("_bzw_notice", None)
         if notice:
             getattr(st, notice[0])(notice[1])
         allowed, wait = _THROTTLE.check(_now())
         if not allowed:
             st.error(f"Too many wrong passwords. Try again in {core.wait_text(wait)}.")
-        with st.form("bzw_login", clear_on_submit=True):
-            pw = st.text_input("Password", type="password", key="bzw_pw", autocomplete="current-password")
-            go = st.form_submit_button("Sign in")
+        with st.form("bzw_login", clear_on_submit=True, border=False):
+            pw = st.text_input("Password", type="password", key="bzw_pw", autocomplete="current-password", placeholder="Your workspace password")
+            go = st.form_submit_button("Sign in", type="primary")
         if go:
             now = _now()
             allowed, wait = _THROTTLE.check(now)
@@ -104,7 +123,7 @@ def _login_form(cfg: core.Settings, ip: str):
                 lock = _THROTTLE.failure(now)
                 log.write(f"sign-in FAILED{_who(ip)}" + (f", locked for {lock} s" if lock else ""), now)
                 st.error("That password is not right." + (f" Locked for {core.wait_text(lock)}." if lock else ""))
-        st.caption("Your session ends after " + (f"{cfg.idle_minutes} minutes without activity" if cfg.idle_minutes < 120 else f"{cfg.idle_minutes // 60} hours without activity") + f", or {cfg.max_hours} hours after you sign in.")
+        st.caption("Session ends after " + (f"{cfg.idle_minutes} minutes idle" if cfg.idle_minutes < 120 else f"{cfg.idle_minutes // 60} hours idle") + f" or {cfg.max_hours} hours after sign-in.")
     st.stop()
 
 
@@ -113,8 +132,8 @@ def sign_out_button(label: str = "Sign out"):
     if SESSION_KEY not in st.session_state:
         return
     try:
-        clicked = st.button(label, key="bzw_signout", type="tertiary")
-    except Exception:                                               # noqa: BLE001 - an older Streamlit without the 'tertiary' button type
+        clicked = st.button(label, key="bzw_signout", type="secondary", icon=":material/logout:")
+    except Exception:                                               # noqa: BLE001 - an older Streamlit without button icons
         clicked = st.button(label, key="bzw_signout")
     if clicked:
         audit().write("signed out", _now())
