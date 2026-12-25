@@ -11,6 +11,9 @@ THE DAY, as the earlier steps established it (all times local):
 A SESSION KEY LASTS UNTIL MIDNIGHT (or 24 hours), so it is asked for ONCE in the morning and used for every Breeze step of the day. If a step says the key has expired, the launcher asks for a new one and carries on.
 
 PLANS: day (everything that is left today, from now), evening, morning, poller, workspace, key. 'day' on a Saturday or Sunday is refused (there is no session); the weekend plan is 'morning'.
+STEP 42: exchange holidays (config/nse_holidays.txt, read by core/market_calendar.py) count as closed days exactly like a weekend: 'day', 'poller' and 'evening' are refused with the
+holiday's name and the next trading day, and 'morning' is the recommended plan (it fetches the last trading day's candle). Pass holidays=... (a {date: name} dict); without it only
+weekends are closed, as before.
 Nothing here places an order, reads or prints a secret value, or touches the database.
 """
 from __future__ import annotations
@@ -25,6 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+from core import market_calendar as MC
 from core import secrets_file as SF
 
 SESSION_KEY_NAME, API_KEY_NAME, API_SECRET_NAME = "BZW_BREEZE_SESSION", "BZW_BREEZE_API_KEY", "BZW_BREEZE_API_SECRET"
@@ -98,13 +102,17 @@ def at(now: datetime, hm: tuple) -> datetime:
     return now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
 
 
-def is_trading_weekday(now: datetime) -> bool:
-    return now.weekday() < 5
+def is_trading_weekday(now: datetime, holidays=None) -> bool:
+    """A trading day: a weekday that is not a listed exchange holiday."""
+    return MC.is_trading_day(now, holidays)
 
 
-def recommend(now: datetime) -> tuple:
+def recommend(now: datetime, holidays=None) -> tuple:
     """(plan name, reason) for this moment."""
-    if not is_trading_weekday(now):
+    if not is_trading_weekday(now, holidays):
+        if now.weekday() < 5:
+            return "morning", (MC.closed_text(now, holidays) + " There is no session today, so nothing is polled or collected. The only job is the morning routine (the candle of "
+                               f"{MC.prev_trading_day(now, holidays):%a %d %b}), if it has not run yet.")
         return "morning", "It is the weekend: there is no session. Friday's data is published overnight, so the morning routine is the job to run."
     if now < at(now, POLLER_AT):
         return "day", "A trading day is about to start: the whole day's jobs, from now."
@@ -113,13 +121,16 @@ def recommend(now: datetime) -> tuple:
     return "day", "The session is over: what is left of the day's jobs."
 
 
-def default_morning(now: datetime) -> bool:
-    """Include the morning routine in the day plan? Tuesday to Friday before 09:00: yes (it fetches the previous day). Monday: no (the weekend run did Friday). Later than 09:00: no (it would delay the poller)."""
-    return now.weekday() in (1, 2, 3, 4) and now < at(now, POLLER_AT)
+def default_morning(now: datetime, holidays=None) -> bool:
+    """Include the morning routine in the day plan? Only when the previous trading day was YESTERDAY and it is before 09:00 (normally Tuesday to Friday). Monday, or the day after an
+    exchange holiday: no (the weekend or holiday run already fetched it). Later than 09:00: no (it would delay the poller)."""
+    if not is_trading_weekday(now, holidays) or now >= at(now, POLLER_AT):
+        return False
+    return MC.prev_trading_day(now, holidays) == now.date() - timedelta(days=1)
 
 
-def build_plan(name: str, now: datetime, with_workspace: bool = False, morning: bool | None = None) -> list:
-    """The steps of a plan, in order. Raises LauncherError for an unknown plan or a day plan on a weekend."""
+def build_plan(name: str, now: datetime, with_workspace: bool = False, morning: bool | None = None, holidays=None) -> list:
+    """The steps of a plan, in order. Raises LauncherError for an unknown plan, or for a day, poller or evening plan on a closed day (weekend or exchange holiday)."""
     if name not in PLANS:
         raise LauncherError(f"unknown plan '{name}' (use one of: {', '.join(PLANS)}).")
     S = STEPS
@@ -129,14 +140,18 @@ def build_plan(name: str, now: datetime, with_workspace: bool = False, morning: 
         return [S["workspace"]]
     if name == "morning":
         return [S["morning"]]
+    closed = not is_trading_weekday(now, holidays)
+    if closed and name in ("day", "poller", "evening") and now.weekday() < 5:
+        raise LauncherError(MC.closed_text(now, holidays) + " Nothing was run: there is no session to poll and no new option chain to collect. "
+                            "If the morning routine has not run today, use it (python scripts/go.py morning).")
     if name == "poller":
         return [S["poller"]]
     if name == "evening":
         return [S["vwap"], S["evening"], S["backup"]]
-    if not is_trading_weekday(now):
+    if closed:
         raise LauncherError("the day plan needs a weekday: there is no session on a weekend. Use the morning routine instead (python scripts/go.py morning).")
     steps = [S["workspace"]] if with_workspace else []
-    if morning if morning is not None else default_morning(now):
+    if morning if morning is not None else default_morning(now, holidays):
         steps.append(S["morning"])
     return steps + [S["poller"], S["vwap"], S["evening"], S["backup"]]
 

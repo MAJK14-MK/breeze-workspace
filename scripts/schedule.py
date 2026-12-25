@@ -25,7 +25,7 @@ WHAT 'DONE' MEANS (checked in your files, never assumed): evening = a chain with
 backup holds them; intraday = the day's event log shows a finished session; probe = raw probe files exist. A day that is over and not done is MISSED, and the line says what it costs. A job that has never
 been used (the intraday poll before its first day) is 'not set up yet', not 'missed'.
 
-OPTIONS  --db FILE  --data FOLDER  --days N (week, default 7)  --holidays 2026-12-25,2027-01-26 (days the exchange is closed; this tool does not know the NSE calendar)
+OPTIONS  --db FILE  --data FOLDER  --days N (week, default 7)  --holidays 2026-12-25,2027-01-26 (extra closed days; Step 42: the dates in config/nse_holidays.txt are always used)
          --awake 06:30-23:30 (the hours you will look at the laptop; extra looks are only placed inside them)  --now 'YYYY-MM-DD HH:MM' (for testing)  --out FILE (ics)
 EXIT CODES  0 normal | 1 it could not run (bad option, database not readable when one was asked for) | 2 'now' found something MISSED or LATE that needs attention.
 """
@@ -129,6 +129,16 @@ def parse_holidays(text) -> set:
             raise ScheduleError(f"--holidays: '{part}' is not a date like 2026-12-25.")
         out.add(d)
     return out
+
+
+def read_calendar(root) -> tuple:
+    """({date: name}, notes) from config/nse_holidays.txt (Step 42). Empty when the calendar module or the file is missing: then only --holidays and weekends are closed, as before."""
+    try:
+        sys.path.insert(0, str(root))
+        from core import market_calendar as MC                       # noqa: PLC0415
+    except Exception:                                                # noqa: BLE001
+        return {}, []
+    return MC.read_holidays(root)
 
 
 def at(d: date, hm: tuple) -> datetime:
@@ -665,7 +675,7 @@ def cmd_week(now: datetime, facts: Facts, learned: Learned, holidays: set, days:
         say(f"\nWARNING {day:%a %d %b}: {msg}.")
     if not facts.probe_done:
         say(f"\nNot yet done, once: {CMD['probe']}  (any time, {PROBE_CALLS} calls; shows the real option-chain columns).")
-    say("\nHolidays are not known to this tool: add them with --holidays 2026-12-25 and the plan moves with them.")
+    say("\nExchange holidays come from config/nse_holidays.txt (add more with --holidays 2026-12-25); the plan moves with them.")
     return 0
 
 
@@ -790,6 +800,8 @@ def main(argv=None, out=None, now: datetime | None = None) -> int:
         say(f"STOP: {e}")
         return 1
     root = Path(args.root)
+    cal, cal_notes = read_calendar(root)                             # Step 42: config/nse_holidays.txt; --holidays adds to it
+    holidays |= set(cal)
     data = Path(args.data) if args.data else root / "data"
     db = Path(args.db) if args.db else None
     if db is None:
@@ -802,6 +814,10 @@ def main(argv=None, out=None, now: datetime | None = None) -> int:
             except Exception:                                        # noqa: BLE001
                 pass
     facts = gather(data, db if Path(db).exists() else None, now)
+    if Path(root, "config", "nse_holidays.txt").exists():
+        facts.notes += cal_notes
+    if now.weekday() < 5 and now.date() in cal:
+        facts.notes.append(f"today is an exchange holiday ({cal[now.date()]}): no intraday poll and no evening routine today")
     if not Path(db).exists():
         facts.notes.append(f"there is no database at {db}: durations, costs and candle timing are defaults")
     learned = learn(facts.runs, facts.n_inst, awake)

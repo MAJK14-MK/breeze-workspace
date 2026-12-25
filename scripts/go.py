@@ -16,6 +16,7 @@ A failed job does not stop the others: the summary at the end lists what worked 
   python scripts/go.py workspace       open the workspace               python scripts/go.py key         only enter today's session key
 Options: --plan (show the plan, run nothing) | --yes (do not ask to confirm) | --with-workspace (day: also open the workspace first) | --morning / --no-morning (day: force it in or out) | --root FOLDER.
 If a routine says the database is busy, close the workspace window: the workspace and the jobs share the database.
+Step 42: exchange holidays listed in config/nse_holidays.txt are closed days like a weekend: the day, poller and evening plans are refused with the holiday's name.
 Nothing here places an order, and no secret is ever printed.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from core import launcher as LN
+from core import market_calendar as MC
 
 MENU = [("day", "Full trading day"), ("evening", "Evening jobs (VWAP, evening routine, backup)"), ("morning", "Morning routine"), ("poller", "Intraday poller only"),
         ("workspace", "Open the workspace"), ("key", "Enter today's session key only"),
@@ -148,11 +150,15 @@ def main(argv=None, ctx=None) -> int:
     ctx.root = root
     now = ctx.now()
     plan = args.plan
+    holidays, problems = MC.read_holidays(root)                      # Step 42: exchange holidays count as closed days
+    for line in problems:
+        if MC.holidays_path(root).exists():                          # a typo in the file is shown; a missing file only means 'weekends only', as before Step 42
+            ctx.say(f"note: {line}")
     if plan is None:
         if not ctx.interactive:
             ctx.say("No plan was given and there is no console to ask on. Use:  python scripts/go.py day")
             return 1
-        plan = menu(ctx, *LN.recommend(now))
+        plan = menu(ctx, *LN.recommend(now, holidays))
         if plan == "quit":
             return 0
     try:
@@ -162,7 +168,7 @@ def main(argv=None, ctx=None) -> int:
             LN.preflight([], ctx, need_key_prep=True)
             LN.acquire_session_key(ctx, force=True)
             return 0
-        steps = LN.build_plan(plan, now, with_workspace=args.with_workspace, morning=args.morning)
+        steps = LN.build_plan(plan, now, with_workspace=args.with_workspace, morning=args.morning, holidays=holidays)
         ctx.say(f"\nPlan: {dict(MENU).get(plan, plan)}")
         for line in LN.describe(steps, now):
             ctx.say(line)

@@ -22,7 +22,8 @@ WHAT IT RECORDS, in data/intraday/<day>/ (files only: NO database is held open a
 WHAT IT PROTECTS.
   The call budget (Breeze: 100 calls a minute, 5,000 a day). Your evening chains and morning candles need about 1,700, so a run may use at most 5,000 - 1,700 - what is already used today
   (and never more than --max-calls). If that does not cover the whole session it says so first and when it will run out. NIFTY + BANKNIFTY, two expiries each, every 3 minutes costs 1,008 calls for the whole session (126 polls x 8 calls).
-  Holidays and frozen data. If every chain is identical to the last one for 5 polls in a row it stops (an exchange holiday, or Breeze serving old figures) instead of spending calls on nothing.
+  Holidays (Step 42): on a day listed in config/nse_holidays.txt 'run' refuses before logging in, like on a weekend (--force overrides).
+  Frozen data. If every chain is identical to the last one for 5 polls in a row it stops (an exchange holiday, or Breeze serving old figures) instead of spending calls on nothing.
   Gaps. A laptop that sleeps, or a late start, leaves gaps: they are recorded as such, never filled with invented data and never caught up with a burst of calls. (After a sleep the poller notices
   the time that passed and carries on with the next poll time.) A restart the same day does not repeat the poll times an earlier run already collected.
   Bad responses. A response for the wrong expiry or underlying, or with a side missing, is not stored. Anything odd that is still stored carries a note in the summary's 'quality' column.
@@ -484,6 +485,15 @@ def parse_expiries_arg(text: str) -> dict:
     return out
 
 
+def _holidays(root) -> dict:
+    """{date: name} from config/nse_holidays.txt under the root folder (Step 42). Empty when the calendar module or the file is missing: then only weekends are closed, as before."""
+    try:
+        from core import market_calendar as MC                          # noqa: PLC0415
+    except Exception:                                                    # noqa: BLE001
+        return {}
+    return MC.load(root)
+
+
 # ================================================================ the polling loop
 class Clock:
     def now(self) -> datetime:
@@ -681,6 +691,11 @@ def cmd_run(args, data: Path, db, clock, say, client_factory=None, dry=False) ->
         return 1
     if now.weekday() >= 5 and not args.force:
         say(f"Today is {now:%A}: the market is closed, so there is nothing to poll. Nothing was run (add --force to run anyway).")
+        return 0
+    holidays = _holidays(args.root)                                      # Step 42: exchange holidays from config/nse_holidays.txt
+    if day in holidays and not args.force:
+        say(f"Today, {now:%a %d %b %Y}, is an exchange holiday ({holidays[day]}): the market is closed, so there is nothing to poll. Nothing was run, and no Breeze call was made "
+            "(add --force to run anyway).")
         return 0
     if not any(s >= now - GRACE for s in slot_times(day, args.every)):
         say(f"It is {now:%H:%M}: the session ended at {CLOSE[0]}:{CLOSE[1]}. Nothing was run.")

@@ -8,12 +8,14 @@ nothing, changes nothing. It only RUNS your three existing read-only checks and 
 Run it by double-clicking Status.bat, or:  python scripts/check_day.py
 Close the workspace first: the checks read the database, which allows one program at a time (it says so if it is busy).
 Options: --timeout SECONDS (per check, default 120) | --root FOLDER.
+Step 42: exchange holidays (config/nse_holidays.txt) are known: a WARN that only expects data for a holiday is shown but not counted.
 Exit code: 0 everything looks fine | 1 something needs attention (it says what).
 """
 from __future__ import annotations
 
 import argparse
 import os
+from datetime import datetime
 import re
 import subprocess
 import sys
@@ -59,8 +61,35 @@ def status_of(line: str):
     return None
 
 
-def analyse(results: dict) -> tuple:
-    """(attention: list of sentences, next_command: str or ''). A check that could not run is itself something to look at."""
+EXPECTED_RE = re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{1,2}) ([A-Z][a-z]{2}) (\d{4}) is expected")
+
+
+def closed_expected_day(line: str, holidays) -> str | None:
+    """Step 42: the closed day a WARN line wrongly expects data for ('Fri 25 Dec 2026'), or None. The data check (scripts/evening.py check) only knows weekends, so on an exchange
+    holiday it expects that day's candle and chain; such a WARN is not a problem and is not counted."""
+    m = EXPECTED_RE.search(line)
+    if not m or not holidays:
+        return None
+    try:
+        d = datetime.strptime(" ".join(m.group(2, 3, 4)), "%d %b %Y").date()
+    except ValueError:
+        return None
+    return m.group(0)[:-len(" is expected")] if d in holidays else None
+
+
+def load_holidays(root) -> dict:
+    """{date: name} from config/nse_holidays.txt (Step 42); empty when the calendar module or the file is missing."""
+    try:
+        sys.path.insert(0, str(root))
+        from core import market_calendar as MC                        # noqa: PLC0415
+    except Exception:                                                  # noqa: BLE001
+        return {}
+    return MC.load(root)
+
+
+def analyse(results: dict, holidays=None) -> tuple:
+    """(attention: list of sentences, next_command: str or ''). A check that could not run is itself something to look at. WARN lines that only expect data for an exchange
+    holiday (Step 42) are left out."""
     att, nxt = [], ""
     for title, key in (("What is done and what is due", "schedule"), ("Is the stored data current", "evening"), ("Intraday collection", "intraday")):
         r = results[key]
@@ -84,7 +113,7 @@ def analyse(results: dict) -> tuple:
             att.append("The schedule check says something needs attention (exit code 2); read its lines above.")
     e = results["evening"]
     if e["found"] and not e["busy"] and not e["timeout"]:
-        att += [l.strip()[:150] for l in e["lines"] if l.strip().upper().startswith("WARN")]
+        att += [l.strip()[:150] for l in e["lines"] if l.strip().upper().startswith("WARN") and not closed_expected_day(l, holidays)]
     i = results["intraday"]
     if i["found"] and not i["busy"] and not i["timeout"]:
         att += [l.strip()[:150] for l in i["lines"] if l.strip().lower().startswith("gap:") or " gap:" in l.lower()]
@@ -117,10 +146,18 @@ def main(argv=None, out=print) -> int:
     results = {}
     for (title, script, a), key in zip(CHECKS, ("schedule", "evening", "intraday")):
         results[key] = run_check(script, a, root, max(5, args.timeout))
+    holidays = load_holidays(root)
+    today = datetime.now().date()
     out("Breeze day check (read-only: no Breeze call, nothing changed)")
+    if today.weekday() < 5 and today in holidays:
+        out(f"Today, {today:%a %d %b %Y}, is an exchange holiday ({holidays[today]}): no intraday poll and no evening routine today.")
     for (title, _, _), key in zip(CHECKS, ("schedule", "evening", "intraday")):
         show(title, results[key], out)
-    att, nxt = analyse(results)
+        if key == "evening":
+            named = sorted({x for x in (closed_expected_day(l, holidays) for l in results[key]["lines"] if l.strip().upper().startswith("WARN")) if x})
+            for x in named:
+                out(f"   (exchange holiday: {x} has no session, so the WARN lines expecting it are not counted below)")
+    att, nxt = analyse(results, holidays)
     out("\n" + "=" * 60)
     if not att:
         out("EVERYTHING LOOKS FINE: nothing is missed, the data is current, and no gaps are reported.")

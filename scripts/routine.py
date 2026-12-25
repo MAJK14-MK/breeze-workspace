@@ -11,7 +11,8 @@ WHAT YOUR OWN LOG SHOWED. Option chains must be taken on the day (Breeze gives o
 THE GATES. After the history step the routine checks the database (read-only): is the expected day's candle really stored, and for nearly every instrument (a partly published day is refused)?
 If not, it says NOT READY, runs nothing that depends on it (no futures calls, no snapshot, no signal log) and exits with code 3. Nothing is lost: run the morning routine again later.
 The same check follows the futures step, so signals are never logged against yesterday's futures. 'Expected day' is the latest finished trading day by the 16:00 rule download_history uses;
-if that day was an exchange holiday (the routine does not know the NSE calendar) run it with  --expect YYYY-MM-DD  naming the last trading day.
+Step 42: the exchange holidays listed in config/nse_holidays.txt are known (the evening routine refuses on them, and the morning routine waits for the last real trading day);
+for a holiday that is not in the file, run it with  --expect YYYY-MM-DD  naming the last trading day.
 
 THE CALL BUDGET. ICICI Direct documents 100 calls per minute and 5,000 calls per day for Breeze (api.icicidirect.com/breezeapi/documents and icicidirect.com/faqs/fno/what-is-the-rate-limit-for-breeze-api).
 Your 10 Dec log shows over 4,000 calls in the rows alone, because the futures were re-fetched five times at 447 calls each and found nothing new four times. The routine reads today's total from
@@ -89,14 +90,31 @@ def prev_weekday(d: date) -> date:
     return d
 
 
-def expected_day(now: datetime) -> date:
-    """The latest trading day whose daily candle should be finished: today from 16:00 on a weekday, otherwise the last weekday before today. (The rule of core/history.py; NSE holidays are not known.)"""
+def prev_trading(d: date, holidays=()) -> date:
+    """The trading day before d: weekends and the listed exchange holidays are skipped (Step 42)."""
+    d -= timedelta(days=1)
+    while d.weekday() >= 5 or d in holidays:
+        d -= timedelta(days=1)
+    return d
+
+
+def expected_day(now: datetime, holidays=()) -> date:
+    """The latest trading day whose daily candle should be finished: today from 16:00 on a trading day, otherwise the last trading day before today. (The rule of core/history.py.)
+    Step 42: the exchange holidays in config/nse_holidays.txt are skipped, so on the morning after a holiday (or on the holiday itself) no --expect is needed."""
     d = now.date()
-    if d.weekday() >= 5:
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-        return d
-    return d if (now.hour, now.minute) >= CLOSE else prev_weekday(d)
+    if d.weekday() >= 5 or d in holidays:
+        return prev_trading(d, holidays)
+    return d if (now.hour, now.minute) >= CLOSE else prev_trading(d, holidays)
+
+
+def load_holidays(root) -> dict:
+    """{date: name} from config/nse_holidays.txt (Step 42); empty when the calendar module or the file is missing (then only weekends are closed, as before)."""
+    try:
+        sys.path.insert(0, str(root))
+        from core import market_calendar as MC                       # noqa: PLC0415
+    except Exception:                                                # noqa: BLE001
+        return {}
+    return MC.load(root)
 
 
 def qi(name: str) -> str:
@@ -291,17 +309,20 @@ def port_in_use(port: int) -> bool:
         return False
 
 
-def preflight(profile: str, now: datetime, force: bool = False, used=None, port=None, root=None, steps=()) -> dict:
+def preflight(profile: str, now: datetime, force: bool = False, used=None, port=None, root=None, steps=(), holidays=None) -> dict:
     """{'notes': [(level, text)], 'stop': text or '', 'stop_code': 0 or 1}. A refusal because it is the wrong time of day or week is not an error (exit 0); one because of the call budget or a missing script is (exit 1)."""
     notes, stop, code = [], "", 0
-    hm, weekend = (now.hour, now.minute), now.weekday() >= 5
+    holidays = holidays or {}
+    holiday = holidays.get(now.date()) if now.weekday() < 5 else None   # Step 42: a listed exchange holiday is a closed day like a weekend
+    hm, weekend = (now.hour, now.minute), now.weekday() >= 5 or holiday is not None
     if root is not None:
         for s in steps:
             if not (Path(root) / "scripts" / s.script).exists():
                 notes.append(("fail", f"scripts/{s.script} was not found, so the '{s.name}' step can not run."))
     if profile == "evening":
         if weekend and not force:
-            stop = f"Today is {now:%A}: the market is closed, so there is no new option chain to collect. Nothing was run (add --force to run anyway)."
+            what = f"an exchange holiday ({holiday})" if holiday else f"{now:%A}"
+            stop = f"Today is {what}: the market is closed, so there is no new option chain to collect. Nothing was run (add --force to run anyway)."
         elif hm < CLOSE and not force:
             stop = (f"It is {now:%H:%M}: the market may still be open, and a chain taken now is not an end-of-day chain (collect_fno.py would refuse it too). Run the evening routine after 16:00, "
                     "or 16:30 or later to be safe. Nothing was run.")
@@ -418,9 +439,10 @@ def cmd_when(args, db: Path, emit) -> int:
 
 def cmd_run(profile: str, args, root: Path, data: Path, db: Path, now: datetime, emit) -> int:
     say0 = lambda s="": emit(s + "\n")
+    holidays = load_holidays(root)
     expect = None
     if profile == "morning":
-        expect = parse_day(args.expect) if args.expect else expected_day(now)
+        expect = parse_day(args.expect) if args.expect else expected_day(now, holidays)
         if expect is None:
             say0("STOP: --expect must look like 2026-12-10")
             return 1
@@ -429,7 +451,7 @@ def cmd_run(profile: str, args, root: Path, data: Path, db: Path, now: datetime,
         used = read_db(db, lambda con: calls_today(con, now.date()))
     except Exception:                                                # noqa: BLE001
         used = None
-    pre = preflight(profile, now, args.force, used, args.workspace_port, root, steps)
+    pre = preflight(profile, now, args.force, used, args.workspace_port, root, steps, holidays)
     head = f"{profile.capitalize()} routine, {now:%a %d %b %Y %H:%M}" + (f" (waiting for the candle of {nice_day(expect)})" if expect else "")
     if pre["stop"] or args.dry_run or any(l == "fail" for l, _ in pre["notes"]):
         say0(head)

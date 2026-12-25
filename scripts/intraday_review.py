@@ -41,11 +41,21 @@ PHASE1_DAYS = 10
 VWAP_ALIASES = {"CNXBAN": ("CNXBAN", "BANKNIFTY", "NIFTYBANK"), "NIFTY": ("NIFTY", "NIFTY50")}
 
 
+def load_holidays(root) -> dict:
+    """{date: name} from config/nse_holidays.txt (Step 42); empty when the calendar module or the file is missing (then only weekends are skipped, as before)."""
+    try:
+        from core import market_calendar as MC                        # noqa: PLC0415
+    except Exception:                                                  # noqa: BLE001
+        return {}
+    return MC.load(root)
+
+
 # ================================================================ the week
-def weekdays_back(to: date, n: int) -> list:
+def weekdays_back(to: date, n: int, holidays=()) -> list:
+    """The last n TRADING days up to the given day: weekends and (Step 42) the exchange holidays in config/nse_holidays.txt are skipped, so a holiday is neither 'MISSING' nor a break in the Phase 1 run."""
     out, d = [], to
     while len(out) < n:
-        if d.weekday() < 5:
+        if d.weekday() < 5 and d not in holidays:
             out.append(d)
         d -= timedelta(days=1)
     return sorted(out)
@@ -93,12 +103,16 @@ def cmd_week(args, data, db, say) -> int:
     if to is None:
         say("STOP: --to must look like 2026-12-18")
         return 1
-    days = weekdays_back(to, args.days)
+    holidays = load_holidays(args.root)
+    days = weekdays_back(to, args.days, holidays)
+    skipped = sorted(d for d in holidays if days[0] <= d <= days[-1] and d.weekday() < 5)
     eod, err = eod_chain_days(db)
     if err:
         say(f"note: the end-of-day chain dates could not be read ({err}). Close the workspace and run this again for that column.")
     rows = [day_row(data, d, eod, err is None) for d in days]
     say(f"Intraday week review (read-only), {days[0]:%a %d %b} to {days[-1]:%a %d %b %Y}")
+    if skipped:
+        say("Exchange holidays left out (market closed): " + ", ".join(f"{d:%a %d %b} {holidays[d]}" for d in skipped))
     say(f"{'day':<12}{'EOD chain':<10}{'polls':>6}  {'first':<6}{'last':<6}{'gap slots':>10}{'failed':>8}{'calls':>7}  {'stopped':<10}{'notes':>6}  {'expiries polled':<20} VWAP bars")
     for r in rows:
         say(f"{r['day']:%a %d %b}  {r['eod_chain']:<10}{r['polls']:>6}  {r['first']:<6}{r['last']:<6}{r['gap_slots']:>10}{r['failed']:>8}{r['calls']:>7}  {str(r['stopped']):<10}{r['quality_notes']:>6}  {r['expiries']:<20} {r['vwap']}")
@@ -252,7 +266,8 @@ def summary_lines(show: pd.DataFrame, codes: list, pcr_tol: float) -> list:
 
 
 def cmd_replay(args, data, say) -> int:
-    days = intraday_days(data)
+    holidays = load_holidays(args.root)
+    days = [d for d in intraday_days(data) if d not in holidays]      # Step 42: polls taken on an exchange holiday are frozen figures, not a session
     f, t = (IN.parse_day(args.from_) if args.from_ else None), (IN.parse_day(args.to) if args.to else None)
     days = [d for d in days if (f is None or d >= f) and (t is None or d <= t)]
     if not days:
