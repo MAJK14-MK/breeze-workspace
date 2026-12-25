@@ -19,8 +19,8 @@ OPTIONS
   --force         run even on a Saturday or Sunday              --workspace-port N      the port to look at (default 8502)
 
 THE CHECK looks at your files only (it never starts anything): are the newest candles the newest trading day; do the option chains and the F&O files reach it; was the day's signal log written;
-are the outcomes up to date, and does the newest backup hold the newest signal day (and is it under 5 days old); which weekdays have no signal file (a holiday looks the same as a missed evening: this tool does not
-know the NSE holiday list, so it can not tell which). A missed evening can not be made up later, so this is worth reading.
+are the outcomes up to date, and does the newest backup hold the newest signal day (and is it under 5 days old); which weekdays have no signal file (Step 42: the exchange holidays in config/nse_holidays.txt are left out, and a holiday
+is never the 'expected' day). A missed evening can not be made up later, so this is worth reading.
 
 EXIT CODE  0 everything worked and is up to date | 1 a step failed | 2 every step worked but something is out of date (read the lines marked WARN) | 130 you pressed Ctrl+C.
 Every run is written to data/evening_logs/ (the newest 30 are kept). Close the workspace window before running: Windows can not replace files that are open.
@@ -113,18 +113,33 @@ def prev_weekday(d: date) -> date:
     return d
 
 
-def expected_session(now: datetime, cutoff: tuple = CHECK_AFTER) -> date:
-    """The trading day whose candles should be there by now: today from the cutoff time (hour, minute) on a weekday, otherwise the last weekday before today. NSE holidays are not known here."""
+def load_holidays(root) -> dict:
+    """{date: name} from config/nse_holidays.txt (Step 42); empty when the calendar module or the file is missing (then only weekends are closed, as before)."""
+    try:
+        sys.path.insert(0, str(root))
+        from core import market_calendar as MC                        # noqa: PLC0415
+    except Exception:                                                  # noqa: BLE001
+        return {}
+    return MC.load(root)
+
+
+def expected_session(now: datetime, cutoff: tuple = CHECK_AFTER, holidays=None) -> date:
+    """The trading day whose candles should be there by now: today from the cutoff time (hour, minute) on a trading day, otherwise the last trading day before today.
+    Step 42: weekends and the exchange holidays in config/nse_holidays.txt are skipped (pass holidays; without them only weekends are skipped, as before)."""
+    hol = holidays or {}
     d = now.date()
-    if d.weekday() < 5 and (now.hour, now.minute) >= tuple(cutoff):
+    if d.weekday() < 5 and d not in hol and (now.hour, now.minute) >= tuple(cutoff):
         return d
-    return prev_weekday(d)
+    d = prev_weekday(d)
+    while d in hol:
+        d = prev_weekday(d)
+    return d
 
 
-def weekday_gaps(first: date, last: date, have: set) -> list:
+def weekday_gaps(first: date, last: date, have: set, holidays=None) -> list:
     out, d = [], first
     while d <= last:
-        if d.weekday() < 5 and d not in have:
+        if d.weekday() < 5 and d not in have and d not in (holidays or {}):
             out.append(d)
         d += timedelta(days=1)
     return out
@@ -147,10 +162,12 @@ def preflight(root: Path, data: Path, steps: list, now: datetime, workspace_port
         notes.append(("fail", f"scripts/{s.script} was not found, so the '{s.name}' step can not run."))
     if not Path(data).is_dir():
         notes.append(("fail", f"There is no data folder at {data}."))
-    if now.weekday() >= 5 and not force:
-        stop = f"Today is {now:%A}: NSE is closed, so there is nothing new to collect. Nothing was run (add --force to run anyway)."
-    elif now.weekday() >= 5:
-        notes.append(("warn", f"Today is {now:%A}: NSE is closed. Running anyway (--force)."))
+    hol = load_holidays(root).get(now.date()) if now.weekday() < 5 else None   # Step 42
+    closed = f"{now:%A}" if now.weekday() >= 5 else (f"an exchange holiday ({hol})" if hol else None)
+    if closed and not force:
+        stop = f"Today is {closed}: NSE is closed, so there is nothing new to collect. Nothing was run (add --force to run anyway)."
+    elif closed:
+        notes.append(("warn", f"Today is {closed}: NSE is closed. Running anyway (--force)."))
     elif (now.hour, now.minute) < MARKET_DONE:
         notes.append(("warn", f"It is {now:%H:%M}: before {MARKET_DONE[0]}:{MARKET_DONE[1]:02d} the day's end-of-day data may be incomplete or not published yet. Candles usually appear later in the evening; "
                               "if they are missing afterwards, run history and snapshot again."))
@@ -369,11 +386,13 @@ def _backup_facts(folder: Path):
     return {"when": best[0], "name": best[1].name, "latest_signal_day": latest_day}
 
 
-def check_state(data: Path, now: datetime, cutoff: tuple = CHECK_AFTER) -> list:
-    """What the files say about the state of the routine. Reads files only."""
+def check_state(data: Path, now: datetime, cutoff: tuple = CHECK_AFTER, holidays=None) -> list:
+    """What the files say about the state of the routine. Reads files only. Step 42: exchange holidays are read from config/nse_holidays.txt in the project folder (the data folder's parent)
+    unless given, so a holiday is not 'expected' and is not listed as a day with no signal file."""
     data = Path(data)
     out = []
-    expected = expected_session(now, cutoff)
+    holidays = load_holidays(data.parent) if holidays is None else holidays
+    expected = expected_session(now, cutoff, holidays)
     snap = _read_json(data / "snapshot" / "meta.json")
     dates = (snap or {}).get("dates")
     dates = dates if isinstance(dates, dict) else {}
@@ -421,10 +440,10 @@ def check_state(data: Path, now: datetime, cutoff: tuple = CHECK_AFTER) -> list:
                                "python scripts/build_snapshot.py"))
         else:
             out.append(Finding("ok", "Signal log", f"{len(days)} day(s) logged, the newest {newest_log:%a %d %b %Y}."))
-        gaps = weekday_gaps(days[0], max(days[-1], prices or days[-1]), set(days))
+        gaps = weekday_gaps(days[0], max(days[-1], prices or days[-1]), set(days), holidays)
         if gaps:
             shown = ", ".join(f"{g:%d %b}" for g in gaps[:10]) + (f" and {len(gaps) - 10} more" if len(gaps) > 10 else "")
-            out.append(Finding("info", "Days with no signal file", f"{len(gaps)} weekday(s) between {days[0]:%d %b} and the newest candle: {shown}. A holiday looks the same as a missed evening, and this tool does not know the NSE holiday list. "
+            out.append(Finding("info", "Days with no signal file", f"{len(gaps)} weekday(s) between {days[0]:%d %b} and the newest candle: {shown}. Exchange holidays in config/nse_holidays.txt are already left out. "
                                                                   "A day that was missed can not be logged afterwards (a signal is only trustworthy if it was written the evening it was shown)."))
     # outcomes
     oc = _read_json(data / "outcomes" / "meta.json")
