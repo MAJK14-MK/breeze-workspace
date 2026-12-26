@@ -596,7 +596,11 @@ def render():
             _editor(path, wl, symbols, actions)
         mode = st.session_state.get("wl_mode") or "Rows"
         table_view = st.session_state.get("wl_view") or "Overview"
-        st.selectbox("Add a symbol", sorted(valid - set(symbols)), index=None, key="wl_quick_add", placeholder="＋  Search a symbol to add (type to search)",
+        # Step 44: search by symbol or company name: each entry reads "SYMBOL · Company name"; stocks already in the list stay visible with a tick
+        _wl_names = {s: str(tables.display_name(s, n)) for s, n in zip(u["symbol"], u["name"] if "name" in u.columns else u["symbol"])}
+        _wl_have = set(symbols)
+        st.selectbox("Add a symbol", sorted(valid), index=None, key="wl_quick_add", placeholder="＋  Search by symbol or company name (e.g. mahindra)",
+                     format_func=lambda s, _n=_wl_names, _h=_wl_have: f"{s} · {_n.get(s, s)}" + ("  ✓ in list" if s in _h else ""),
                      label_visibility="collapsed", on_change=actions["quick_add"])
         table = tables.build_table(u, symbols, table_view) if mode == "Table" else None
         if not order or (table is not None and table.empty):
