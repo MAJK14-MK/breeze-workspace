@@ -47,7 +47,8 @@ if _MISSING:
 
 DAILY_LIMIT = 5000                    # Breeze: 5,000 calls per day (100 per minute)
 WARN_FROM = 4000
-EVENING_COST, MORNING_COST = 1000, 700    # what a normal run spends: chains about 930, candles about 225 + futures about 447
+EVENING_COST, MORNING_COST = 1000, 2000   # Step 45: chains about 930 | candles for the daily list (about 1,500) + futures about 447
+HISTORY_CALLS = 2500                      # Step 45: the call limit given to download_history.py --scope daily in the morning
 EVENING_CALLS, MORNING_CALLS = 2500, 1000
 THIN_SHARE = 0.9                      # a newest day with fewer than 90% of the previous day's instruments is a partly published day
 GATE_NOT_READY = 3
@@ -197,6 +198,25 @@ def read_runs(con, job: str, limit: int = 40) -> list:
 
 
 # ================================================================ the gates
+def _daily_scope_sql(root=None) -> str:
+    """Step 45: the SQL condition (on instruments i) for the stocks the morning routine updates every day."""
+    f = Path(root or ROOT) / "config" / "daily_symbols.txt"
+    names = [s.strip().upper().replace("'", "") for s in (f.read_text(encoding="utf-8").splitlines() if f.exists() else []) if s.strip() and not s.strip().startswith("#")]
+    if names:
+        return "(i.has_fno OR i.is_index OR i.nse_symbol IN (" + ",".join("'" + s + "'" for s in names) + "))"
+    return "(i.has_fno OR i.is_index)"
+
+
+def _scoped_count(con, day) -> int:
+    """Step 45: how many stocks OF THE DAILY LIST have a daily candle on `day` (0 when it can not be worked out; the gate then uses the plain count)."""
+    try:
+        rows = q(con, "SELECT COUNT(DISTINCT c.stock_code) FROM candles_cash c JOIN instruments i ON CAST(i.breeze_code AS VARCHAR) = CAST(c.stock_code AS VARCHAR) "
+                      f"WHERE CAST(c.{qi('interval')} AS VARCHAR) = '1day' AND SUBSTR(CAST(c.ts AS VARCHAR), 1, 10) = ? AND {_daily_scope_sql()}", [day.isoformat()])
+        return int(rows[0][0] or 0)
+    except Exception:                                                # noqa: BLE001
+        return 0
+
+
 def check_candles(con, expect: date) -> tuple:
     """(ok, text). Is the expected day's daily candle stored, for nearly every instrument?"""
     days = cash_days(con, 3)
@@ -207,7 +227,9 @@ def check_candles(con, expect: date) -> tuple:
         return False, (f"NOT READY: the newest daily candle in the database is {nice_day(newest)}, but {nice_day(expect)} is expected. Breeze has not published it yet (candles have been appearing overnight; "
                        f"run  python scripts/routine.py when  to see when). Nothing is wrong and nothing was lost: futures, the snapshot and the signal log were not touched. Run the morning routine again later. "
                        f"If {nice_day(expect)} was an exchange holiday, run it with  --expect {prev_weekday(expect).isoformat()}.")
-    if newest == expect and len(days) > 1 and days[1][1] and n < THIN_SHARE * days[1][1]:
+    base = _scoped_count(con, days[1][0]) if len(days) > 1 else 0          # Step 45: the daily list's stocks on the previous day
+    base = base or (days[1][1] if len(days) > 1 else 0)
+    if newest == expect and len(days) > 1 and base and n < THIN_SHARE * base:
         return False, (f"NOT READY: {nice_day(expect)} is only partly published: {n} instruments have its candle, against {days[1][1]} on {nice_day(days[1][0])}. Signals logged now would be missing "
                        "stocks for good, so nothing further was run. Run the morning routine again later.")
     return True, f"Candle check OK: the newest daily candle is {nice_day(newest)} ({n} instruments), as expected."
@@ -289,7 +311,7 @@ def evening_steps(calls: int = EVENING_CALLS) -> list:
 
 def morning_steps(expect: date, db, calls: int = MORNING_CALLS, hf: bool = True) -> list:
     exp, dbs = expect.isoformat(), str(db)
-    return [EV.Step("history", "download_history.py", (), True, (), "daily candles from Breeze"),
+    return [EV.Step("history", "download_history.py", ("--scope", "daily", "--max-calls", str(HISTORY_CALLS)), True, (), "daily candles: F&O stocks, indices and the liquid stocks of config/daily_symbols.txt (Step 45)"),
             EV.Step("candles_ready", "routine.py", ("gate", "candles", "--expect", exp, "--db", dbs), False, (), "is the day's candle stored, for nearly every instrument?"),
             EV.Step("futures", "collect_fno.py", ("futures", "--max-calls", str(int(calls))), True, ("candles_ready",), "futures candles"),
             EV.Step("futures_ready", "routine.py", ("gate", "futures", "--expect", exp, "--db", dbs), False, ("candles_ready",), "are the futures stored for that day?"),
@@ -330,7 +352,7 @@ def preflight(profile: str, now: datetime, force: bool = False, used=None, port=
             notes.append(("warn", f"It is {now:%H:%M}: the closing figures may still be settling. 16:30 or later is safer for the chain."))
     else:
         if not weekend and hm >= CLOSE and not force:
-            stop = (f"It is {now:%H:%M}: today's daily candle is not published until overnight, so this would spend about 225 Breeze calls to find nothing. Run the morning routine tomorrow "
+            stop = (f"It is {now:%H:%M}: today's daily candle is not published until overnight, so this would spend about 1,500 Breeze calls to find nothing. Run the morning routine tomorrow "
                     "before 09:15 (or add --force to look anyway). Nothing was run.")
         elif not weekend and hm >= OPEN and hm < CLOSE:
             notes.append(("warn", f"It is {now:%H:%M}: the market is open. Signals logged now are computed from yesterday's close, but they are no longer logged before the open."))

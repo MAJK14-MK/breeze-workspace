@@ -23,8 +23,8 @@ from core.breeze_client import BreezeClient, BreezeError
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--symbols", help="comma-separated NSE symbols (index codes such as NIFTY work too)")
-ap.add_argument("--scope", choices=["fno", "all"], default="fno",
-                help="fno = F&O stocks and indices (default); all = every cash stock")
+ap.add_argument("--scope", choices=["fno", "all", "daily"], default="fno",
+                help="fno = F&O stocks and indices (default); all = every cash stock; daily = F&O + indices + config/daily_symbols.txt (Step 45)")
 ap.add_argument("--years", type=float, default=5, help="how much history to hold (default 5)")
 ap.add_argument("--chunk-days", type=int, default=700, help="calendar days per request (default 700)")
 ap.add_argument("--max-calls", type=int, default=2000, help="stop after this many calls in one run")
@@ -47,6 +47,15 @@ if args.symbols:
     where = f"nse_symbol IN ({names})"
 elif args.scope == "fno":
     where += " AND (has_fno OR is_index)"
+elif args.scope == "daily":                                     # Step 45: F&O stocks + indices + config/daily_symbols.txt
+    _daily_file = Path(__file__).resolve().parents[1] / "config" / "daily_symbols.txt"
+    _daily = [s.strip().upper().replace("'", "") for s in (_daily_file.read_text(encoding="utf-8").splitlines() if _daily_file.exists() else [])
+              if s.strip() and not s.strip().startswith("#")]
+    if _daily:
+        where += " AND (has_fno OR is_index OR nse_symbol IN (" + ",".join("'" + s + "'" for s in _daily) + "))"
+    else:
+        print("note: config/daily_symbols.txt is missing or empty, so only the F&O stocks and indices are updated (run scripts/build_daily_list.py).")
+        where += " AND (has_fno OR is_index)"
 rows = con.execute(
     f"SELECT nse_symbol, breeze_code, is_index, mapping_status FROM instruments WHERE {where} "
     "ORDER BY is_index DESC, nse_symbol").fetchall()
