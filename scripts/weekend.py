@@ -1,4 +1,5 @@
-"""Step 46: the weekend run (Saturday and Sunday, or an exchange holiday). Started by Weekend.bat in the project folder.
+"""Step 46b: the weekend run (Saturday and Sunday, or an exchange holiday). Started by Weekend.bat in the project folder.
+46b: every line of the download is shown AS IT HAPPENS (before, Python held the output back until the end), and Ctrl+C stops cleanly.
 
 What it does, in order (each step's output is shown and saved in data/routine_logs/):
   1. checks it is a weekend or a listed exchange holiday (config/nse_holidays.txt), and that the workspace is closed;
@@ -16,6 +17,7 @@ Progress is saved after every stock, so stopping (Ctrl+C) or a closed laptop los
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import socket
 import subprocess
@@ -60,15 +62,24 @@ class Log:
 
 
 def run(log: Log, title: str, args: list) -> tuple:
-    """Run one script, showing and logging its output. (exit code, full output)."""
+    """Run one script, showing and logging each line of its output as it is printed. (exit code, full output)."""
     log.line(f"\n=== {title}\n    python {' '.join(args)}")
-    p = subprocess.Popen([sys.executable, *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")    # 46b: a piped Python otherwise holds its output back
+    p = subprocess.Popen([sys.executable, "-u", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", env=env, bufsize=1)
     out = []
-    for raw in p.stdout:
-        s = raw.rstrip("\n")
-        out.append(s)
-        log.line("    " + s)
-    code = p.wait()
+    try:
+        for raw in p.stdout:
+            s = raw.rstrip("\n")
+            out.append(s)
+            log.line("    " + s)
+        code = p.wait()
+    except KeyboardInterrupt:
+        try:
+            p.wait(timeout=30)                                        # the script also got Ctrl+C: let it finish saving
+        except Exception:                                            # noqa: BLE001
+            p.kill()
+        raise
     log.line(f"    -> exit code {code}")
     return code, "\n".join(out)
 
@@ -111,6 +122,7 @@ def main(argv=None, now: datetime | None = None, runner=run) -> int:
     if left == 0:
         log.line("\nEvery stock is already up to date: nothing to download.")
     else:
+        log.line("\n    (Logging in, then a progress line every 10 stocks. A full run of 4,500 calls takes a long time: Breeze allows 100 calls a minute.)")
         code, _ = runner(log, f"2/4 Candles for every NSE stock (at most {args.calls:,} calls)", ["scripts/download_history.py", "--scope", "all", "--max-calls", str(args.calls)])
         if code != 0:
             log.line("\nThe download stopped early (see the STOPPED line above: usually the session key or the daily budget). Everything fetched so far is saved.")
@@ -140,4 +152,8 @@ def main(argv=None, now: datetime | None = None, runner=run) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nStopped with Ctrl+C. Everything downloaded so far is saved: run Weekend.bat again to continue.", flush=True)
+        raise SystemExit(130)
